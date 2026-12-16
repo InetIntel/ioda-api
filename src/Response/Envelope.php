@@ -135,7 +135,10 @@ class Envelope
      */
     public function getCopyright()
     {
-        return self::COPYRIGHT;
+        return sprintf(
+            "This data is Copyright (c) 2021-%s Georgia Tech Research Corporation. All Rights Reserved.",
+            date('Y')
+        );
     }
 
     /**
