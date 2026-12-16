@@ -103,6 +103,11 @@ class SignalsController extends ApiController
     const TIMESTAMP_SNAP_SECONDS = 300; // 5-minute interval boundaries
     const CACHE_TTL_RECENT = 60;        // 1 minute for relative/recent windows
     const CACHE_TTL_HISTORICAL = 600;   // 10 minutes for older historical windows
+    const MAX_RAW_ENTITY_CODES = 50;
+    const MAX_RAW_MANY_ENTITIES_THRESHOLD = 20;
+    const MAX_RAW_MANY_ENTITIES_WINDOW = 604800; // 7 days in seconds
+    const MAX_EVENTS_BROAD_WINDOW = 2419200; // 28 days in seconds
+    const MAX_EVENTS_SPECIFIC_ENTITY_CODES = 20;
 
     private function snapTimestamp(int $ts, bool $roundUp = false): int
     {
@@ -185,6 +190,20 @@ class SignalsController extends ApiController
         if(count($metas)<1){
             throw new InvalidArgumentException(
                 sprintf("cannot find corresponding metadata entity %d", count($metas))
+            );
+        }
+
+        if (count($metas) > self::MAX_RAW_ENTITY_CODES) {
+            throw new InvalidArgumentException(
+                sprintf("cannot query more than %d entities at once", self::MAX_RAW_ENTITY_CODES)
+            );
+        }
+
+        if (count($metas) > self::MAX_RAW_MANY_ENTITIES_THRESHOLD &&
+            ($until->getEpochTime() - $from->getEpochTime()) > self::MAX_RAW_MANY_ENTITIES_WINDOW) {
+            throw new InvalidArgumentException(
+                sprintf("time range must not exceed %d days when querying more than %d entities",
+                    self::MAX_RAW_MANY_ENTITIES_WINDOW / 86400, self::MAX_RAW_MANY_ENTITIES_THRESHOLD)
             );
         }
     }
@@ -352,8 +371,15 @@ class SignalsController extends ApiController
         $from = $env->getParam('from');
         $until = $env->getParam('until');
         $datasource_str = $env->getParam('datasource');
-	$maxPoints = $env->getParam('maxPoints');
-	$extraParams = $env->getParam('sourceParams');
+        $maxPoints = $env->getParam('maxPoints');
+        $extraParams = $env->getParam('sourceParams');
+
+        if ($entityCode !== null && $entityCode !== '' &&
+            count(explode(',', $entityCode)) > self::MAX_RAW_ENTITY_CODES) {
+            $env->setError(sprintf("cannot query more than %d entity codes at once", self::MAX_RAW_ENTITY_CODES));
+            return $this->json($env, 400);
+        }
+
         $metas = $this->metadataService->search($entityType, $entityCode);
 
         /* Mildly dirty hack added by Shane to provide a "default"
@@ -555,6 +581,22 @@ class SignalsController extends ApiController
         $from = $this->snapTimestamp((int)$env->getParam('from'));
         $until = $this->snapTimestamp((int)$env->getParam('until'), true);
         $maxPoints = $env->getParam('maxPoints');
+
+        if ($until < $from) {
+            $env->setError("'until' timestamp must be greater than or equal to 'from'");
+            return $this->json($env, 400);
+        }
+
+        $codes = ($entityCode !== null && $entityCode !== '') ? explode(',', $entityCode) : [];
+        $hasSpecificEntities = !empty($codes) && count($codes) <= self::MAX_EVENTS_SPECIFIC_ENTITY_CODES;
+        if (!$hasSpecificEntities && ($until - $from) > self::MAX_EVENTS_BROAD_WINDOW) {
+            $env->setError(sprintf(
+                "time window must not exceed %d days without a specific entityCode filter (up to %d codes)",
+                self::MAX_EVENTS_BROAD_WINDOW / 86400,
+                self::MAX_EVENTS_SPECIFIC_ENTITY_CODES
+            ));
+            return $this->json($env, 400);
+        }
 
         // execute queries based on the datasources' defined backends
         $keyParams = [$entityType, $entityCode, $from, $until, $maxPoints];
