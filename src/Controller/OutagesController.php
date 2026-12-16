@@ -94,6 +94,8 @@ use Symfony\Component\Serializer\SerializerInterface;
 class OutagesController extends ApiController
 {
     const MAX_LIMIT = 5000;
+    const MAX_BROAD_WINDOW = 2419200; // 28 days in seconds
+    const MAX_SPECIFIC_ENTITY_CODES = 20;
 
     private function parseTimestampParameter($text){
         if (ctype_digit($text)) { // text is positive integer
@@ -168,7 +170,8 @@ class OutagesController extends ApiController
     }
 
     private function sanitizeInputs($from, $until, $datasource, $format,
-            $limit, $page, $extendWindow){
+            $limit, $page, $extendWindow,
+            ?string $entityType = null, ?string $entityCode = null, ?array $relatedTo = null){
         if(!isset($from)){
             throw new \InvalidArgumentException(
                 "'from' timestamp must be set"
@@ -178,6 +181,21 @@ class OutagesController extends ApiController
         if(!isset($until)){
             throw new \InvalidArgumentException(
                 "'until' timestamp must be set"
+            );
+        }
+
+        if ($until < $from) {
+            throw new \InvalidArgumentException(
+                "'until' timestamp must be greater than or equal to 'from'"
+            );
+        }
+
+        $codes = ($entityCode !== null && $entityCode !== '') ? explode(',', $entityCode) : [];
+        $hasSpecificEntities = !empty($codes) && count($codes) <= self::MAX_SPECIFIC_ENTITY_CODES;
+        if (!$hasSpecificEntities && ($until - $from) > self::MAX_BROAD_WINDOW) {
+            throw new \InvalidArgumentException(
+                sprintf("time window must not exceed %d days without a specific entityCode filter (up to %d codes)",
+                    self::MAX_BROAD_WINDOW / 86400, self::MAX_SPECIFIC_ENTITY_CODES)
             );
         }
         if ($datasource && !$this->datasourceService->isValidDatasource($datasource)){
@@ -474,7 +492,7 @@ class OutagesController extends ApiController
         /* SANTIY CHECKS */
         try {
             $this->sanitizeInputs($from, $until, $datasource, null, $limit,
-                    $page, $extendWindow);
+                    $page, $extendWindow, $entityType, $entityCode, $relatedTo);
         } catch (\InvalidArgumentException $ex) {
             $env->setError($ex->getMessage());
             return $this->json($env, 400);
@@ -764,7 +782,7 @@ class OutagesController extends ApiController
         // sanitize user inputs
         try {
             $this->sanitizeInputs($from, $until, $datasource, $format,
-                    $limit, $page, $extendWindow);
+                    $limit, $page, $extendWindow, $entityType, $entityCode, $relatedTo);
         } catch (\InvalidArgumentException $ex) {
             $env->setError($ex->getMessage());
             return $this->json($env, 400);
@@ -966,7 +984,7 @@ class OutagesController extends ApiController
 
         try {
             $this->sanitizeInputs($from, $until, null, null, $limit, $page,
-                    $extendWindow);
+                    $extendWindow, $entityType, $entityCode, $relatedTo);
         } catch (\InvalidArgumentException $ex) {
             $env->setError($ex->getMessage());
             return $this->json($env, 400);
