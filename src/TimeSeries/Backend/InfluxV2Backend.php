@@ -81,6 +81,101 @@ use DateTime;
 class InfluxV2Backend
 {
 
+    private function createCurlHandle(string $query, string $secret, string $influx_uri)
+    {
+        $ch = curl_init();
+        curl_setopt($ch, CURLOPT_URL, "$influx_uri");
+        curl_setopt($ch, CURLOPT_HTTPHEADER, array(
+            'Content-Type: application/json',
+            'Accept: */*',
+            "Authorization: Bearer $secret"
+        ));
+        curl_setopt($ch, CURLOPT_POST, 1);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $query);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
+        curl_setopt($ch, CURLOPT_UNRESTRICTED_AUTH, true);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 60);
+        return $ch;
+    }
+
+    private function decodeResponse($ch, $output, string $influx_uri): array
+    {
+        if ($output === false || curl_errno($ch) !== 0) {
+            $err = curl_error($ch);
+            throw new BackendException("curl error querying InfluxDB ($influx_uri): " . $err);
+        }
+
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        if ($httpCode >= 400) {
+            throw new BackendException("InfluxDB returned HTTP $httpCode: " . substr($output, 0, 500));
+        }
+
+        $decoded = json_decode($output, true);
+        if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
+            throw new BackendException("Failed to decode JSON response from InfluxDB: " . json_last_error_msg());
+        }
+        return $decoded ?? [];
+    }
+
+    /**
+     * Execute multiple InfluxDB Flux queries concurrently using curl_multi.
+     *
+     * @param string[] $queries Map of arbitrary key => Flux query JSON string
+     * @return array Map of key => decoded response array
+     * @throws BackendException
+     */
+    public function sendMultiQueries(array $queries, string $secret, string $influx_uri): array
+    {
+        if (empty($queries)) {
+            return [];
+        }
+        if (!$secret) {
+            throw new BackendException("Missing INFLUXDB_SECRET environment variable");
+        }
+        if (!$influx_uri) {
+            throw new BackendException("Missing INFLUXDB_API environment variable");
+        }
+
+        $mh = curl_multi_init();
+        $handles = [];
+
+        try {
+            foreach ($queries as $key => $query) {
+                $ch = $this->createCurlHandle($query, $secret, $influx_uri);
+                curl_multi_add_handle($mh, $ch);
+                $handles[$key] = $ch;
+            }
+
+            do {
+                $status = curl_multi_exec($mh, $active);
+                if ($active && $status === CURLM_OK) {
+                    if (curl_multi_select($mh) === -1) {
+                        usleep(1000);
+                    }
+                }
+            } while ($active && $status === CURLM_OK);
+
+            if ($status !== CURLM_OK) {
+                throw new BackendException("curl_multi error querying InfluxDB ($influx_uri): " . curl_multi_strerror($status));
+            }
+
+            $results = [];
+            foreach ($handles as $key => $ch) {
+                $output = curl_multi_getcontent($ch);
+                $results[$key] = $this->decodeResponse($ch, $output, $influx_uri);
+            }
+            return $results;
+        } finally {
+            foreach ($handles as $ch) {
+                curl_multi_remove_handle($mh, $ch);
+                curl_close($ch);
+            }
+            curl_multi_close($mh);
+        }
+    }
+
     /**
      * @param string $query
      * @return array
@@ -95,45 +190,13 @@ class InfluxV2Backend
             throw new BackendException("Missing INFLUXDB_API environment variable");
         }
 
-        // create curl resource
-        $ch = curl_init();
-        curl_setopt($ch, CURLOPT_URL, "$influx_uri");
-        curl_setopt($ch, CURLOPT_HTTPHEADER, array(
-            'Content-Type: application/json',
-            'Accept: */*',
-            "Authorization: Bearer $secret"
-        ));
-        curl_setopt($ch, CURLOPT_POST, 1);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $query);
-        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-
-        //return the transfer as a string
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-        curl_setopt($ch, CURLOPT_VERBOSE, true);
-        curl_setopt($ch, CURLOPT_UNRESTRICTED_AUTH, true);
-
-        // $output contains the output string
-        $output = curl_exec($ch);
-
-        if ($output === false) {
-            $err = curl_error($ch);
+        $ch = $this->createCurlHandle($query, $secret, $influx_uri);
+        try {
+            $output = curl_exec($ch);
+            return $this->decodeResponse($ch, $output, $influx_uri);
+        } finally {
             curl_close($ch);
-            throw new BackendException("curl error querying InfluxDB ($influx_uri): " . $err);
         }
-
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        // close curl resource to free up system resources
-        curl_close($ch);
-
-        if ($httpCode >= 400) {
-            throw new BackendException("InfluxDB returned HTTP $httpCode: " . substr($output, 0, 500));
-        }
-
-        $decoded = json_decode($output, true);
-        if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
-            throw new BackendException("Failed to decode JSON response from InfluxDB: " . json_last_error_msg());
-        }
-        return $decoded ?? [];
     }
 
     private function upstreamDelayCompare($a, $b) {
@@ -245,7 +308,7 @@ class InfluxV2Backend
         return $res;
     }
 
-    private function parseReturnValue($responseJson, $finalresult,
+    public function parseReturnValue($responseJson, $finalresult,
         $queriedStep, $mergeStrat) {
         if (!array_key_exists("results", $responseJson)) {
             return $finalresult;
