@@ -107,16 +107,51 @@ class OutagesAlertsService
     }
 
     /**
-     * Filter and squash a stream of alerts, stopping early once $maxResults
-     * squashed alerts have been collected.
+     * Stream filtered and squashed alerts without holding all raw alerts in memory.
+     *
+     * @return \Generator|OutagesAlert[]
      */
-    private function collectAlerts(
+    public function iterateAlerts(
+        $from, $until, $entityType, $entityCode,
+        $datasource, $page=0,
+        $relatedType=null, $relatedCode=null, $ignoreMethods=null,
+        $extendWindow=0
+    ): \Generator {
+        $ignorePatterns = ($ignoreMethods !== null && $ignoreMethods !== '') ? explode(",", $ignoreMethods) : [];
+        $sqlIgnoredMethods = $this->extractSqlIgnoredMethods($ignoreMethods);
+        $currentLevel = [];
+
+        if ($relatedType != null) {
+            $entities = $this->metadataService->search($entityType, $entityCode, null, null, $page, false, $relatedType, $relatedCode);
+            $codes = [];
+            foreach ($entities as $entity) {
+                $codes[] = $entity->getCode();
+            }
+            $code_chunks = array_chunk($codes, 1000, true);
+            foreach ($code_chunks as $code_chunk) {
+                $stream = $this->repo->iterateAlerts(
+                    $from, $until, $entityType, implode(",", $code_chunk),
+                    $datasource, null, null, $extendWindow, $sqlIgnoredMethods
+                );
+                yield from $this->filterAndSquashStream($stream, $ignorePatterns, $currentLevel);
+            }
+        } else {
+            $stream = $this->repo->iterateAlerts(
+                $from, $until, $entityType, $entityCode,
+                $datasource, $relatedType, $relatedCode, $extendWindow, $sqlIgnoredMethods
+            );
+            yield from $this->filterAndSquashStream($stream, $ignorePatterns, $currentLevel);
+        }
+    }
+
+    /**
+     * @return \Generator|OutagesAlert[]
+     */
+    private function filterAndSquashStream(
         iterable $stream,
         array $ignorePatterns,
-        array &$currentLevel,
-        array &$squashed,
-        ?int $maxResults
-    ): void {
+        array &$currentLevel
+    ): \Generator {
         foreach ($stream as $alert) {
             $alert->setDatasource($this->datasourceService->fqidToDatasourceName($alert->getFqid()));
 
@@ -129,19 +164,15 @@ class OutagesAlertsService
 
             if (!array_key_exists($alertId, $currentLevel)) {
                 $currentLevel[$alertId] = $level;
-                $squashed[] = $alert;
+                yield $alert;
             } else {
                 $cl = $currentLevel[$alertId];
                 if (($cl == "critical" && $level == "normal") ||
                     ($cl != "critical" && $cl != $level)) {
                     // N->W[->C], N->C, C->N
                     $currentLevel[$alertId] = $level;
-                    $squashed[] = $alert;
+                    yield $alert;
                 }
-            }
-
-            if ($maxResults !== null && count($squashed) >= $maxResults) {
-                break;
             }
         }
     }
@@ -166,42 +197,24 @@ class OutagesAlertsService
             $extendWindow=0
             )
     {
-        // find alerts, already sorted by time
         $pageNum = (int)($page ?? 0);
         $maxResults = $limit ? (int)$limit * ($pageNum + 1) : null;
-        $ignorePatterns = ($ignoreMethods !== null && $ignoreMethods !== '') ? explode(",", $ignoreMethods) : [];
-        $sqlIgnoredMethods = $this->extractSqlIgnoredMethods($ignoreMethods);
-
         $alerts = [];
-        $currentLevel = [];
 
-        if ($relatedType != null) {
-            $entities = $this->metadataService->search($entityType, $entityCode, null, null, $page, false, $relatedType, $relatedCode);
-            $codes = [];
-            foreach ($entities as $entity) {
-                $codes[] = $entity->getCode();
+        $stream = $this->iterateAlerts(
+            $from, $until, $entityType, $entityCode,
+            $datasource, $page, $relatedType, $relatedCode,
+            $ignoreMethods, $extendWindow
+        );
+
+        foreach ($stream as $alert) {
+            $alerts[] = $alert;
+            if ($maxResults !== null && count($alerts) >= $maxResults) {
+                break;
             }
-            $code_chunks = array_chunk($codes, 1000, true);
-            foreach ($code_chunks as $code_chunk) {
-                $stream = $this->repo->iterateAlerts(
-                    $from, $until, $entityType, implode(",", $code_chunk),
-                    $datasource, null, null, $extendWindow, $sqlIgnoredMethods
-                );
-                $this->collectAlerts($stream, $ignorePatterns, $currentLevel, $alerts, $maxResults);
-                if ($maxResults !== null && count($alerts) >= $maxResults) {
-                    break;
-                }
-            }
-        } else {
-            $stream = $this->repo->iterateAlerts(
-                $from, $until, $entityType, $entityCode,
-                $datasource, $relatedType, $relatedCode, $extendWindow, $sqlIgnoredMethods
-            );
-            $this->collectAlerts($stream, $ignorePatterns, $currentLevel, $alerts, $maxResults);
         }
 
         if ($limit) {
-            // paginate
             $alerts = array_slice($alerts, (int)$limit * $pageNum, (int)$limit);
         }
 
