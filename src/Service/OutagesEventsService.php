@@ -72,7 +72,7 @@ class OutagesEventsService
      * @param $eventMap
      * @return array
      */
-    private function mergeOverlappingEvents($eventMap, $meritCutoff): array
+    private function mergeOverlappingEvents($eventMap, $meritCutoff, bool $trackAlerts = true): array
     {
         if (!count($eventMap)) {
             return [];
@@ -128,7 +128,15 @@ class OutagesEventsService
                     $lastEvent['fqScores'][$eFqid] = $event['fqScores'][$eFqid];
                 }
 
-                $lastEvent['alerts'] = array_merge($lastEvent['alerts'], $event["alerts"]);
+                if ($lastEvent['method'] !== $event['method']) {
+                    $lastEvent['method'] = 'multiple';
+                }
+                if ($lastEvent['source'] !== $event['source']) {
+                    $lastEvent['source'] = 'overall';
+                }
+                if ($trackAlerts) {
+                    $lastEvent['alerts'] = array_merge($lastEvent['alerts'], $event["alerts"]);
+                }
 
                 $lastEvent['sources'][$event['source']] = true;
                 // put back the popped last merged event
@@ -195,6 +203,114 @@ class OutagesEventsService
     }
 
     /**
+     * Build OutagesEvent objects directly from an entity-ordered alert stream
+     * without buffering all raw alerts in memory.
+     *
+     * @return OutagesEvent[]
+     */
+    public function buildEventsObjectsFromStream(
+        iterable $alerts,
+        $includeAlerts,
+        $format,
+        $from,
+        $until,
+        $limit,
+        $mergeOverlap=false,
+        $page=0,
+        $orderByAttr="time",
+        $orderByOrder="asc",
+        bool $groupedByEntity=true
+    ): array {
+        if (!$groupedByEntity) {
+            $buffered = [];
+            foreach ($alerts as $a) {
+                $buffered[] = $a;
+            }
+            return $this->buildEventsObjects($buffered, $includeAlerts, $format, $from, $until, $limit, $mergeOverlap, $page, $orderByAttr, $orderByOrder);
+        }
+
+        $res = [];
+        $meritCutoff = $from - (3 * 24 * 60 * 60);
+        $trackAlerts = (bool)$includeAlerts;
+
+        $currentEntityKey = null;
+        $currentEntity = null;
+        $currentEvents = [];
+        $currentCurEvents = [];
+
+        foreach ($alerts as $a) {
+            $entityKey = $a->getMetaType() . $a->getMetaCode();
+            if ($currentEntityKey !== null && $entityKey !== $currentEntityKey) {
+                $this->appendEventObjectsForEntity(
+                    $res, $currentEntity, $currentEvents, $currentCurEvents,
+                    $includeAlerts, $format, $until, $mergeOverlap, $meritCutoff, $trackAlerts
+                );
+                $currentEvents = [];
+                $currentCurEvents = [];
+            }
+            $currentEntityKey = $entityKey;
+            $currentEntity = $a->getEntity();
+            $this->processAlertIntoEventMap($a, $from, $until, $currentEvents, $currentCurEvents, $trackAlerts);
+        }
+
+        if ($currentEntityKey !== null) {
+            $this->appendEventObjectsForEntity(
+                $res, $currentEntity, $currentEvents, $currentCurEvents,
+                $includeAlerts, $format, $until, $mergeOverlap, $meritCutoff, $trackAlerts
+            );
+        }
+
+        return $this->sortAndSliceEvents($res, $limit, $page, $orderByAttr, $orderByOrder);
+    }
+
+    private function appendEventObjectsForEntity(
+        array &$res,
+        $entity,
+        array &$events,
+        array &$curEvents,
+        $includeAlerts,
+        $format,
+        $until,
+        bool $mergeOverlap,
+        int $meritCutoff,
+        bool $trackAlerts
+    ): void {
+        $this->finalizeOpenEvents($until, $events, $curEvents);
+        $eventMap = array_filter($events);
+        if (!$eventMap) {
+            return;
+        }
+
+        $rawEvents = [];
+        if ($mergeOverlap) {
+            $rawEvents = $this->mergeOverlappingEvents($eventMap, $meritCutoff, $trackAlerts);
+        } else {
+            foreach ($eventMap as $groupEvents) {
+                foreach ($groupEvents as $event) {
+                    $rawEvents[] = $event;
+                }
+            }
+        }
+
+        foreach ($rawEvents as $event) {
+            $ev = new OutagesEvent(
+                $event['from'],
+                $event['until'],
+                $event['alerts'],
+                $event['score'],
+                $format,
+                $includeAlerts,
+                $event['X-Overlaps-Window'],
+                $mergeOverlap
+            );
+            $ev->setEntity($entity);
+            $ev->setMethod($event['method']);
+            $ev->setDatasource($event['source'] ?? 'unknown');
+            $res[] = $ev;
+        }
+    }
+
+    /**
      * @param $alerts
      * @param $includeAlerts
      * @param $format
@@ -211,26 +327,38 @@ class OutagesEventsService
     {
         $res = [];
         $raw_events = [];
+        $meritCutoff = $from - (3 * 24 * 60 * 60);
+        $trackAlerts = (bool)$includeAlerts;
 
         $alertGroups = $this->groupAlertsByEntity($alerts);
-        foreach($alertGroups as $entity_id => $alerts) {
-            $eventMap = $this->buildEvents($alerts, $from, $until);
+        foreach($alertGroups as $entity_id => $groupAlerts) {
+            $eventMap = $this->buildEvents($groupAlerts, $from, $until, "score", $trackAlerts);
             if ($mergeOverlap) {
-                $raw_events = array_merge($raw_events, $this->mergeOverlappingEvents($eventMap));
+                $merged = $this->mergeOverlappingEvents($eventMap, $meritCutoff, $trackAlerts);
             } else {
+                $merged = [];
                 foreach ($eventMap as $id => $events) {
-                    // id = datasource + entity_type + entity_code
                     foreach ($events as $event) {
-                        $raw_events[] = $event;
+                        $merged[] = $event;
                     }
                 }
             }
-        }
-        foreach($raw_events as $event){
-            $res[] = new OutagesEvent($event['from'], $event['until'],
-                $event['alerts'], $event['score'], $format, $includeAlerts, $event['X-Overlaps-Window'], $mergeOverlap);
+            $entity = $groupAlerts[0]->getEntity();
+            foreach ($merged as $event) {
+                $ev = new OutagesEvent($event['from'], $event['until'],
+                    $event['alerts'], $event['score'], $format, $includeAlerts, $event['X-Overlaps-Window'], $mergeOverlap);
+                $ev->setEntity($entity);
+                $ev->setMethod($event['method']);
+                $ev->setDatasource($event['source'] ?? 'unknown');
+                $res[] = $ev;
+            }
         }
 
+        return $this->sortAndSliceEvents($res, $limit, $page, $orderByAttr, $orderByOrder);
+    }
+
+    private function sortAndSliceEvents(array $res, $limit, $page, $orderByAttr, $orderByOrder): array
+    {
         // source events
         if($orderByAttr=="score"){
             usort($res,
@@ -273,7 +401,7 @@ class OutagesEventsService
      *
      * @return array
      */
-    private function computeSummaryScores(array &$events, int $meritCutoff): array
+    private function computeSummaryScores(array &$events, int $meritCutoff, bool $trackAlerts = true): array
     {
         $res = [];
         foreach (array_keys($events) as $aId) {
@@ -287,7 +415,7 @@ class OutagesEventsService
             }
         }
 
-        $merged = $this->mergeOverlappingEvents($events, $meritCutoff);
+        $merged = $this->mergeOverlappingEvents($events, $meritCutoff, $trackAlerts);
         $total = 0;
         foreach ($merged as $event) {
             $total += $event['score'];
@@ -305,6 +433,98 @@ class OutagesEventsService
     }
 
     /**
+     * Build outage summaries directly from a stream of alerts without holding
+     * all raw OutagesAlert objects or per-event alert lists in memory.
+     *
+     * @return OutagesSummary[]
+     */
+    public function buildEventsSummaryFromStream(iterable $alerts, $from, $until, $limit, $page=0, $orderByAttr="score", $orderByOrder="asc", bool $groupedByEntity=false): array
+    {
+        $meritCutoff = $from - (3 * 24 * 60 * 60);
+        if ($orderByAttr == "time") {
+            $orderByAttr = "score";
+        }
+
+        $res = [];
+
+        if ($groupedByEntity) {
+            $currentEntityKey = null;
+            $currentEntity = null;
+            $currentEvents = [];
+            $currentCurEvents = [];
+
+            foreach ($alerts as $a) {
+                $entityKey = $a->getMetaType() . $a->getMetaCode();
+                if ($currentEntityKey !== null && $entityKey !== $currentEntityKey) {
+                    $this->appendSummaryForEntity(
+                        $res, $currentEntity, $currentEvents, $currentCurEvents,
+                        $until, $meritCutoff
+                    );
+                    $currentEvents = [];
+                    $currentCurEvents = [];
+                }
+                $currentEntityKey = $entityKey;
+                $currentEntity = $a->getEntity();
+                $this->processAlertIntoEventMap(
+                    $a, $from, $until, $currentEvents, $currentCurEvents, false
+                );
+            }
+
+            if ($currentEntityKey !== null) {
+                $this->appendSummaryForEntity(
+                    $res, $currentEntity, $currentEvents, $currentCurEvents,
+                    $until, $meritCutoff
+                );
+            }
+        } else {
+            $eventsByEntity = [];
+            $curEventsByEntity = [];
+            $entities = [];
+
+            foreach ($alerts as $a) {
+                $entityKey = $a->getMetaType() . $a->getMetaCode();
+                if (!array_key_exists($entityKey, $eventsByEntity)) {
+                    $eventsByEntity[$entityKey] = [];
+                    $curEventsByEntity[$entityKey] = [];
+                    $entities[$entityKey] = $a->getEntity();
+                }
+                $this->processAlertIntoEventMap(
+                    $a, $from, $until,
+                    $eventsByEntity[$entityKey],
+                    $curEventsByEntity[$entityKey],
+                    false
+                );
+            }
+
+            foreach (array_keys($eventsByEntity) as $entityKey) {
+                $this->appendSummaryForEntity(
+                    $res, $entities[$entityKey], $eventsByEntity[$entityKey],
+                    $curEventsByEntity[$entityKey], $until, $meritCutoff
+                );
+                unset($eventsByEntity[$entityKey], $curEventsByEntity[$entityKey], $entities[$entityKey]);
+            }
+        }
+
+        return $this->sortAndSliceSummaries($res, $limit, $page, $orderByAttr, $orderByOrder);
+    }
+
+    private function appendSummaryForEntity(
+        array &$res,
+        $entity,
+        array &$events,
+        array &$curEvents,
+        $until,
+        int $meritCutoff
+    ): void {
+        $this->finalizeOpenEvents($until, $events, $curEvents);
+        $eventmap = array_filter($events);
+        if ($eventmap) {
+            $scores = $this->computeSummaryScores($eventmap, $meritCutoff, false);
+            $res[] = new OutagesSummary($scores, $entity, $this->countEventsFromMap($eventmap));
+        }
+    }
+
+    /**
      * Summarize all events during the time period by entities. One summary per
      * entitiy for the entire time period.
      *
@@ -315,7 +535,7 @@ class OutagesEventsService
      * @param int|null $page
      * @param string|null $orderByAttr
      * @param string|null $orderByOrder
-     * @return OutagesEvent[]
+     * @return OutagesSummary[]
      */
     public function buildEventsSummary($alerts, $from, $until, $limit, $page=0, $orderByAttr="score", $orderByOrder="asc"): array
     {
@@ -330,14 +550,19 @@ class OutagesEventsService
         $alertGroups = $this->groupAlertsByEntity($alerts);
         foreach($alertGroups as $entity_id => $alerts){
             // all alerts here have the entity
-            $eventmap = $this->buildEvents($alerts, $from, $until);
+            $eventmap = $this->buildEvents($alerts, $from, $until, "score", false);
             if(!$eventmap){
                 continue;
             }
-            $scores = $this->computeSummaryScores($eventmap, $meritCutoff);
+            $scores = $this->computeSummaryScores($eventmap, $meritCutoff, false);
             $res[] = new OutagesSummary($scores, $alerts[0]->getEntity(), $this->countEventsFromMap($eventmap));
         }
 
+        return $this->sortAndSliceSummaries($res, $limit, $page, $orderByAttr, $orderByOrder);
+    }
+
+    private function sortAndSliceSummaries(array $res, $limit, $page, $orderByAttr, $orderByOrder): array
+    {
         if($orderByAttr=="score"){
             usort($res,
                 function ($a, $b) {
@@ -362,7 +587,7 @@ class OutagesEventsService
         return $res;
     }
 
-    private function buildEvents($alerts, $from, $until, $orderBy="score"){
+    private function buildEvents($alerts, $from, $until, $orderBy="score", bool $trackAlerts = true){
         // sort alerts by time
         // usort($alerts, ["App\Outages\OutagesEventsService","cmpAlert"]);
 
@@ -372,69 +597,91 @@ class OutagesEventsService
         $curEvents = []; // curEvents[fqid] -> ongoing event
 
         foreach ($alerts as &$a) {
-            $fqid = $a->getFqid();
-            $aId = $fqid . $a->getMetaType() . $a->getMetaCode(); // event identifier
-            $level = $a->getLevel();
-            $time = $a->getTime();
-            $drop = (abs($a->getHistoryValue() -
-                        $a->getValue()) /
-                    max($a->getHistoryValue(), $a->getValue())) * 100;
-            $method = $a->getMethod();
-            $source = $a->getDatasource();
-
-            // are we tracking any events for this ID?
-            if (!array_key_exists($aId, $events)) {
-                $events[$aId] = [];
-                $curEvents[$aId] = null;
-            }
-            $cE = $curEvents[$aId];
-
-            if ($cE) {
-                // we have an ongoing event for this ID, update it
-                // two cases:
-                // - normal alert => update score and finish event
-                // - !normal alert => update score only
-
-                // update the score based on the prevDrop and prevTime
-                $interAlertMins = ($time - $cE['prevTime']) / 60;
-                $cE['score'] += $cE['prevDrop'] * $interAlertMins;
-                $cE['prevTime'] = $time;
-                $cE['prevDrop'] = $drop;
-                $cE['alerts'][] = $a;
-                $cE['method'] = $method;
-                $cE['datasource'] = $source;
-
-                if ($level === "normal") {
-                    if ($time >= $from) {
-                        $cE['until'] = $time;
-                        $this->finalizeEvent($events, $aId, $cE);
-                    }
-                    $curEvents[$aId] = null;
-                }
-            } else {
-                // this is the first alert for this event
-                 // we can't do anything with a normal-only event
-                if ($level != "normal" && $time <= $until) {
-                    $curEvents[$aId] = [
-                        'fqid' => $fqid,
-                        'metaType' => $a->getMetaType(),
-                        'metaCode' => $a->getMetaCode(),
-                        'from' => $time,
-                        'alerts' => [$a],
-                        'method' => $method,
-                        'source' => $a->getDatasource(),
-                        'X-Overlaps-Window' => ($time < $from),
-                        // until will be set at end
-                        'score' => 0,
-
-                        // temp values
-                        'prevTime' => $time,
-                        'prevDrop' => $drop,
-                    ];
-                }
-            }
+            $this->processAlertIntoEventMap($a, $from, $until, $events, $curEvents, $trackAlerts);
         }
 
+        $this->finalizeOpenEvents($until, $events, $curEvents);
+
+        // remove event keys with empty list of events
+        return array_filter($events);
+    }
+
+    private function processAlertIntoEventMap($a, $from, $until, array &$events, array &$curEvents, bool $trackAlerts): void
+    {
+        $fqid = $a->getFqid();
+        $aId = $fqid . $a->getMetaType() . $a->getMetaCode(); // event identifier
+        $level = $a->getLevel();
+        $time = $a->getTime();
+        $drop = (abs($a->getHistoryValue() -
+                    $a->getValue()) /
+                max($a->getHistoryValue(), $a->getValue())) * 100;
+        $method = $a->getMethod();
+        $source = $a->getDatasource();
+
+        // are we tracking any events for this ID?
+        if (!array_key_exists($aId, $events)) {
+            $events[$aId] = [];
+            $curEvents[$aId] = null;
+        }
+        $cE = $curEvents[$aId];
+
+        if ($cE) {
+            // we have an ongoing event for this ID, update it
+            // two cases:
+            // - normal alert => update score and finish event
+            // - !normal alert => update score only
+
+            // update the score based on the prevDrop and prevTime
+            $interAlertMins = ($time - $cE['prevTime']) / 60;
+            $cE['score'] += $cE['prevDrop'] * $interAlertMins;
+            $cE['prevTime'] = $time;
+            $cE['prevDrop'] = $drop;
+            if ($trackAlerts) {
+                $cE['alerts'][] = $a;
+            }
+            if ($cE['method'] !== $method) {
+                $cE['method'] = 'multiple';
+            }
+            if ($cE['source'] !== $source) {
+                $cE['source'] = 'overall';
+            }
+            $cE['datasource'] = $cE['source'];
+
+            if ($level === "normal") {
+                if ($time >= $from) {
+                    $cE['until'] = $time;
+                    $this->finalizeEvent($events, $aId, $cE);
+                }
+                $curEvents[$aId] = null;
+            } else {
+                $curEvents[$aId] = $cE;
+            }
+        } else {
+            // this is the first alert for this event
+            // we can't do anything with a normal-only event
+            if ($level != "normal" && $time <= $until) {
+                $curEvents[$aId] = [
+                    'fqid' => $fqid,
+                    'metaType' => $a->getMetaType(),
+                    'metaCode' => $a->getMetaCode(),
+                    'from' => $time,
+                    'alerts' => $trackAlerts ? [$a] : [],
+                    'method' => $method,
+                    'source' => $a->getDatasource(),
+                    'X-Overlaps-Window' => ($time < $from),
+                    // until will be set at end
+                    'score' => 0,
+
+                    // temp values
+                    'prevTime' => $time,
+                    'prevDrop' => $drop,
+                ];
+            }
+        }
+    }
+
+    private function finalizeOpenEvents($until, array &$events, array &$curEvents): void
+    {
         // finish any ongoing events by pretending we got a normal at windowEnd
         foreach (array_keys($curEvents) as $aId) {
             $cE = $curEvents[$aId];
@@ -446,9 +693,6 @@ class OutagesEventsService
                 $this->finalizeEvent($events, $aId, $cE);
             }
         }
-
-        // remove event keys with empty list of events
-        return array_filter($events);
     }
 
     private function finalizeEvent(&$events, $aId, $cE) {

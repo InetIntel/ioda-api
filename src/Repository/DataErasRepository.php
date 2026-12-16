@@ -56,6 +56,30 @@ class DataErasRepository extends ServiceEntityRepository
         parent::__construct($registry, DataEraEntity::class);
     }
 
+    public function findAllErasForDatasourceAndType(string $datasource, string $entitytype): array
+    {
+        $em = $this->getEntityManager();
+        $rsm = new ResultSetMappingBuilder($em, ResultSetMappingBuilder::COLUMN_RENAMING_INCREMENT);
+        $rsm->addRootEntityFromClassMetadata('App\Entity\DataEraEntity', 'era');
+
+        $sql =
+            'SELECT ' . $rsm->generateSelectClause() . '
+            FROM ioda_data_eras era
+            WHERE
+                LOWER(era.datasource) = LOWER(:datasource) AND
+                LOWER(era.entity_type) = LOWER(:entitytype) AND
+                era.start_ts != 0 AND
+                era.dev_flag = FALSE
+            ORDER BY era.start_ts';
+
+        $q = $em->createNativeQuery($sql, $rsm)->setParameters([
+            'datasource' => $datasource,
+            'entitytype' => $entitytype,
+        ]);
+
+        return $q->getResult();
+    }
+
     public function findErasForTimeRange($datasource, $entitytype,
             $from, $until)
     {

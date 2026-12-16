@@ -85,6 +85,8 @@ use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Annotation\Route;
 use Symfony\Component\Serializer\SerializerInterface;
+use Symfony\Contracts\Cache\CacheInterface;
+use Symfony\Contracts\Cache\ItemInterface;
 
 /**
  * Class OutagesController
@@ -93,10 +95,37 @@ use Symfony\Component\Serializer\SerializerInterface;
  */
 class OutagesController extends ApiController
 {
-    private function parseTimestampParameter($text){
+    const MAX_LIMIT = 5000;
+    const MAX_BROAD_WINDOW = 2419200; // 28 days in seconds
+    const MAX_SPECIFIC_ENTITY_CODES = 20;
+    const TIMESTAMP_SNAP_SECONDS = 300; // 5-minute interval boundaries
+    const CACHE_TTL_RECENT = 60;        // 1 minute when until is within the last hour
+    const CACHE_TTL_HISTORICAL = 600;   // 10 minutes for older historical windows
+
+    private function fetchCached(
+        CacheInterface $cache,
+        string $prefix,
+        array $keyParams,
+        int $until,
+        callable $loader
+    ) {
+        $cacheKey = 'outages_' . $prefix . '_' . sha1(json_encode($keyParams));
+        $ttl = ($until >= time() - 3600) ? self::CACHE_TTL_RECENT : self::CACHE_TTL_HISTORICAL;
+
+        return $cache->get($cacheKey, function (ItemInterface $item) use ($ttl, $loader) {
+            $item->expiresAfter($ttl);
+            return $loader();
+        });
+    }
+
+    private function parseTimestampParameter($text, bool $roundUp = false){
         if (ctype_digit($text)) { // text is positive integer
             if ($text <= '2147483647') { // for sql Integer type
-                return intval($text);
+                $ts = intval($text);
+                $step = self::TIMESTAMP_SNAP_SECONDS;
+                return $roundUp
+                    ? (int)(ceil($ts / $step) * $step)
+                    : (int)(floor($ts / $step) * $step);
             }
         }
         return null;
@@ -166,7 +195,8 @@ class OutagesController extends ApiController
     }
 
     private function sanitizeInputs($from, $until, $datasource, $format,
-            $limit, $page, $extendWindow){
+            $limit, $page, $extendWindow,
+            ?string $entityType = null, ?string $entityCode = null, ?array $relatedTo = null){
         if(!isset($from)){
             throw new \InvalidArgumentException(
                 "'from' timestamp must be set"
@@ -176,6 +206,21 @@ class OutagesController extends ApiController
         if(!isset($until)){
             throw new \InvalidArgumentException(
                 "'until' timestamp must be set"
+            );
+        }
+
+        if ($until < $from) {
+            throw new \InvalidArgumentException(
+                "'until' timestamp must be greater than or equal to 'from'"
+            );
+        }
+
+        $codes = ($entityCode !== null && $entityCode !== '') ? explode(',', $entityCode) : [];
+        $hasSpecificEntities = !empty($codes) && count($codes) <= self::MAX_SPECIFIC_ENTITY_CODES;
+        if (!$hasSpecificEntities && ($until - $from) > self::MAX_BROAD_WINDOW) {
+            throw new \InvalidArgumentException(
+                sprintf("time window must not exceed %d days without a specific entityCode filter (up to %d codes)",
+                    self::MAX_BROAD_WINDOW / 86400, self::MAX_SPECIFIC_ENTITY_CODES)
             );
         }
         if ($datasource && !$this->datasourceService->isValidDatasource($datasource)){
@@ -190,7 +235,7 @@ class OutagesController extends ApiController
             );
         }
 
-        if(isset($extendWindow) && $limit<0){
+        if(isset($extendWindow) && $extendWindow<0){
             throw new \InvalidArgumentException(
                 sprintf("extendWindow must not be a negative number")
             );
@@ -199,6 +244,12 @@ class OutagesController extends ApiController
         if(isset($limit) && $limit<=0){
             throw new \InvalidArgumentException(
                 sprintf("limit must be greater than 0")
+            );
+        }
+
+        if(isset($limit) && $limit > self::MAX_LIMIT){
+            throw new \InvalidArgumentException(
+                sprintf("limit must not exceed %d", self::MAX_LIMIT)
             );
         }
 
@@ -432,7 +483,8 @@ class OutagesController extends ApiController
     public function alerts(
         Request $request,
         SerializerInterface $serializer,
-        OutagesAlertsService $alertService
+        OutagesAlertsService $alertService,
+        CacheInterface $cache
     ){
         $env = new Envelope('outages.alerts',
             'query',
@@ -453,7 +505,7 @@ class OutagesController extends ApiController
 
         /* LOCAL PARAM PARSING */
         $from = $this->parseTimestampParameter($env->getParam('from'));
-        $until = $this->parseTimestampParameter($env->getParam('until'));
+        $until = $this->parseTimestampParameter($env->getParam('until'), true);
         $datasource = $env->getParam('datasource');
         $limit = $env->getParam('limit');
         $page = $env->getParam('page');
@@ -466,13 +518,25 @@ class OutagesController extends ApiController
         /* SANTIY CHECKS */
         try {
             $this->sanitizeInputs($from, $until, $datasource, null, $limit,
-                    $page, $extendWindow);
+                    $page, $extendWindow, $entityType, $entityCode, $relatedTo);
         } catch (\InvalidArgumentException $ex) {
             $env->setError($ex->getMessage());
             return $this->json($env, 400);
         }
 
-	$alerts = $alertService->findAlerts($from, $until, $entityType, $entityCode, $datasource, $limit, $page, $relatedTo[0], $relatedTo[1], $ignoreMethods, $extendWindow);
+        $keyParams = [
+            $from, $until, $entityType, $entityCode, $datasource,
+            $limit, $page, $relatedTo[0], $relatedTo[1], $ignoreMethods, $extendWindow,
+        ];
+        $alerts = $this->fetchCached($cache, 'alerts', $keyParams, $until, function () use (
+            $alertService, $from, $until, $entityType, $entityCode, $datasource,
+            $limit, $page, $relatedTo, $ignoreMethods, $extendWindow
+        ) {
+            return $alertService->findAlerts(
+                $from, $until, $entityType, $entityCode, $datasource,
+                $limit, $page, $relatedTo[0], $relatedTo[1], $ignoreMethods, $extendWindow
+            );
+        });
         $env->setData($alerts);
         return $this->json($env);
     }
@@ -714,7 +778,8 @@ class OutagesController extends ApiController
         Request $request,
         SerializerInterface $serializer,
         OutagesEventsService $eventsService,
-        OutagesAlertsService $alertsService
+        OutagesAlertsService $alertsService,
+        CacheInterface $cache
     ){
         $env = new Envelope('outages.events',
             'query',
@@ -739,7 +804,7 @@ class OutagesController extends ApiController
 
         /* LOCAL PARAM PARSING */
         $from = $this->parseTimestampParameter($env->getParam('from'));
-        $until = $this->parseTimestampParameter($env->getParam('until'));
+        $until = $this->parseTimestampParameter($env->getParam('until'), true);
         $datasource = $env->getParam('datasource');
         $includeAlerts = $env->getParam('includeAlerts');
         $format = $env->getParam('format');
@@ -756,17 +821,33 @@ class OutagesController extends ApiController
         // sanitize user inputs
         try {
             $this->sanitizeInputs($from, $until, $datasource, $format,
-                    $limit, $page, $extendWindow);
+                    $limit, $page, $extendWindow, $entityType, $entityCode, $relatedTo);
         } catch (\InvalidArgumentException $ex) {
             $env->setError($ex->getMessage());
             return $this->json($env, 400);
         }
 
         // build events
-        $alerts = $alertsService->findAlerts($from, $until, $entityType,
-                $entityCode, $datasource, false, null, $relatedTo[0],
-                $relatedTo[1], $ignoreMethods, $extendWindow);
-        $events = $eventsService->buildEventsObjects($alerts, $includeAlerts, $format, $from, $until, $limit, $overall, $page, $orderBy[0], $orderBy[1]);
+        $keyParams = [
+            $from, $until, $entityType, $entityCode, $datasource,
+            $includeAlerts, $format, $limit, $overall, $page,
+            $orderBy[0], $orderBy[1], $relatedTo[0], $relatedTo[1],
+            $ignoreMethods, $extendWindow,
+        ];
+        $events = $this->fetchCached($cache, 'events', $keyParams, $until, function () use (
+            $alertsService, $eventsService, $from, $until, $entityType, $entityCode,
+            $datasource, $page, $relatedTo, $ignoreMethods, $extendWindow,
+            $includeAlerts, $format, $limit, $overall, $orderBy
+        ) {
+            $alerts = $alertsService->iterateAlerts(
+                $from, $until, $entityType, $entityCode, $datasource,
+                $page, $relatedTo[0], $relatedTo[1], $ignoreMethods, $extendWindow, true
+            );
+            return $eventsService->buildEventsObjectsFromStream(
+                $alerts, $includeAlerts, $format, $from, $until, $limit,
+                $overall, $page, $orderBy[0], $orderBy[1], true
+            );
+        });
 
         $env->setData($events);
         return $this->json($env);
@@ -925,7 +1006,8 @@ class OutagesController extends ApiController
         Request $request,
         SerializerInterface $serializer,
         OutagesEventsService $eventsService,
-        OutagesAlertsService $alertsService
+        OutagesAlertsService $alertsService,
+        CacheInterface $cache
         ){
         $env = new Envelope('outages.summary',
                 'query',
@@ -946,7 +1028,7 @@ class OutagesController extends ApiController
 
         /* LOCAL PARAM PARSING */
         $from = $this->parseTimestampParameter($env->getParam('from'));
-        $until = $this->parseTimestampParameter($env->getParam('until'));
+        $until = $this->parseTimestampParameter($env->getParam('until'), true);
         $limit = $env->getParam('limit');
         $page = $env->getParam('page');
         $entityType = $env->getParam('entityType');
@@ -958,16 +1040,29 @@ class OutagesController extends ApiController
 
         try {
             $this->sanitizeInputs($from, $until, null, null, $limit, $page,
-                    $extendWindow);
+                    $extendWindow, $entityType, $entityCode, $relatedTo);
         } catch (\InvalidArgumentException $ex) {
             $env->setError($ex->getMessage());
             return $this->json($env, 400);
         }
 
-        $alerts = $alertsService->findAlerts($from, $until, $entityType,
-                $entityCode, null, null, null, $relatedTo[0], $relatedTo[1],
-                $ignoreMethods, $extendWindow);
-        $summaries = $eventsService->buildEventsSummary($alerts, $from, $until, $limit, $page, $orderBy[0], $orderBy[1]);
+        $keyParams = [
+            $from, $until, $entityType, $entityCode, $limit, $page,
+            $orderBy[0], $orderBy[1], $relatedTo[0], $relatedTo[1],
+            $ignoreMethods, $extendWindow,
+        ];
+        $summaries = $this->fetchCached($cache, 'summary', $keyParams, $until, function () use (
+            $alertsService, $eventsService, $from, $until, $entityType, $entityCode,
+            $limit, $page, $relatedTo, $ignoreMethods, $extendWindow, $orderBy
+        ) {
+            $alerts = $alertsService->iterateAlerts(
+                $from, $until, $entityType, $entityCode, null, $page,
+                $relatedTo[0], $relatedTo[1], $ignoreMethods, $extendWindow, true
+            );
+            return $eventsService->buildEventsSummaryFromStream(
+                $alerts, $from, $until, $limit, $page, $orderBy[0], $orderBy[1], true
+            );
+        });
 
         $env->setData($summaries);
         return $this->json($env);

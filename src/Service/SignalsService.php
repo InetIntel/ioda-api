@@ -332,37 +332,83 @@ class SignalsService
         }
 
         $perf = [];
+        $dsPlans = [];
+        $queries = [];
 
-        foreach($datasources as $datasource){
-            $now = microtime(true);
-            $backend = "influxv2";
+        foreach ($datasources as $dsIdx => $datasource) {
             $ds = $datasource->getDatasource();
-
             $step = $this->calculateStep($from, $until, $maxPoints, $datasource->getNativeStep());
-            $from = $this->roundDownFromTs($from, $step);
-            $arr = $this->queryForInfluxV2($ds, $entities, $from, $until, $step,
-                        $extraParams);
+            $dsFrom = $this->roundDownFromTs($from, $step);
+
+            [$eraDs, $mergeStrat] = $this->resolveEraDatasource($ds);
+            $f = $dsFrom->getEpochTime();
+            $u = $until->getEpochTime();
+            $entityType = $entities[0]->getType()->getType();
+            $eras = $this->dataErasService->getEras($eraDs, $entityType, $f, $u);
+
+            $eraKeys = [];
+            foreach ($eras as $eraIdx => $era) {
+                if ($era->getStartTime() == 0) {
+                    continue;
+                }
+                $start = max($f, $era->getStartTime());
+                $fin = min($u, $era->getEndTime());
+                $queryKey = $dsIdx . '_' . $eraIdx;
+                $queries[$queryKey] = $this->influxService->buildFluxQuery(
+                    $ds, $entities, new QueryTime($start), new QueryTime($fin),
+                    $step, $era, $extraParams
+                );
+                $eraKeys[] = $queryKey;
+            }
+
+            $dsPlans[] = [
+                'datasource' => $datasource,
+                'ds' => $ds,
+                'step' => $step,
+                'mergeStrat' => $mergeStrat,
+                'eraKeys' => $eraKeys,
+            ];
+        }
+
+        $now = microtime(true);
+        $responses = $this->influxV2Backend->sendMultiQueries(
+            $queries, $this->influxSecret, $this->influxURI
+        );
+        $batchElapsed = microtime(true) - $now;
+
+        foreach ($dsPlans as $plan) {
+            $datasource = $plan['datasource'];
+            $ds = $plan['ds'];
+            $step = $plan['step'];
+            $mergeStrat = $plan['mergeStrat'];
+
+            $finalres = [];
+            foreach ($plan['eraKeys'] as $queryKey) {
+                $finalres = $this->influxV2Backend->parseReturnValue(
+                    $responses[$queryKey], $finalres, $step, $mergeStrat
+                );
+            }
 
             $perf[] = [
-                "datasource"=>$ds,
-                "backend"=>$backend,
-                "timeUsed"=>microtime(true) - $now
+                "datasource" => $ds,
+                "backend" => "influxv2",
+                "timeUsed" => $batchElapsed,
             ];
 
             // post-processing
-            foreach(array_keys($arr) as $code){
-                $ts = $arr[$code];
+            foreach (array_keys($finalres) as $code) {
+                $ts = $finalres[$code];
                 list($entityCode, $subType) = array_pad(explode("|->", $code), 2, '');
-                $ts -> setMetadataEntity($entityMap[$entityCode]);
-                $ts -> setNativeStep($datasource->getNativeStep());
-                if(count($ts -> getValues()) <= 2) {
+                $ts->setMetadataEntity($entityMap[$entityCode]);
+                $ts->setNativeStep($datasource->getNativeStep());
+                if (count($ts->getValues()) <= 2) {
                     // not enough to calculate a true step, use native step instead
-                    $ts->setStep($ts-> getNativeStep());
+                    $ts->setStep($ts->getNativeStep());
                 }
-                $ts -> setFQID($entityMap[$entityCode]->getFQID());
-                $ts -> setDatasource($datasource->getDatasource());
-                $ts -> setSubtype($subType);
-                if(!array_key_exists($entityCode, $ts_array)){
+                $ts->setFQID($entityMap[$entityCode]->getFQID());
+                $ts->setDatasource($ds);
+                $ts->setSubtype($subType);
+                if (!array_key_exists($entityCode, $ts_array)) {
                     $ts_array[$entityCode] = [];
                 }
                 $ts_array[$entityCode][] = $ts;
@@ -404,38 +450,36 @@ class SignalsService
         return $this->outagesBackend->queryOutages($from, $until,$entityType, $entityCode, $maxPoints, $datasource->getDatasource());
     }
 
+    private function resolveEraDatasource(string $datasource): array
+    {
+        if ($datasource == "upstream-delay-penult-asns" ||
+            $datasource == "upstream-delay-penult-e2e-latency") {
+            return ["upstream-delay", "append"];
+        }
+        if ($datasource == "gtr-sarima") {
+            return ["gtr-sarima", "append"];
+        }
+        if ($datasource == "ping-slash24-loss" ||
+            $datasource == "ping-slash24-latency") {
+            return ["ping-slash24-latency", "append"];
+        }
+        if ($datasource == "mozilla") {
+            return ["mozilla", "append"];
+        }
+        return [$datasource, "keepfirst"];
+    }
+
     /**
      * @throws BackendException
      */
     public function queryForInfluxV2(string $datasource, array $entities, QueryTime $from, QueryTime $until, int $step, ?string $extraParam): array
     {
-        $eras = [];
         $f = $from->getEpochTime();
         $u = $until->getEpochTime();
         $finalres = [];
         $entityType = $entities[0]->getType()->getType();
 
-        if ($datasource == "upstream-delay-penult-asns") {
-            $era_ds = "upstream-delay";
-            $mergeStrat = "append";
-
-        } else if ($datasource == "upstream-delay-penult-e2e-latency") {
-            $era_ds = "upstream-delay";
-            $mergeStrat = "append";
-        } else if ($datasource == "gtr-sarima") {
-            $era_ds = "gtr-sarima";
-            $mergeStrat = "append";
-        } else if ($datasource == "ping-slash24-loss" or
-                $datasource == "ping-slash24-latency") {
-            $era_ds = "ping-slash24-latency";
-            $mergeStrat = "append";
-        } else if ($datasource == "mozilla") {
-            $era_ds = "mozilla";
-            $mergeStrat = "append";
-        } else {
-            $era_ds = $datasource;
-            $mergeStrat = "keepfirst";
-        }
+        [$era_ds, $mergeStrat] = $this->resolveEraDatasource($datasource);
         $eras = $this->dataErasService->getEras($era_ds, $entityType,
                 $f, $u);
         foreach ($eras as $era) {

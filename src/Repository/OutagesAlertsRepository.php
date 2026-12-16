@@ -35,8 +35,11 @@
 
 namespace App\Repository;
 
+use App\Entity\MetadataEntity;
+use App\Entity\MetadataEntityType;
 use App\Entity\OutagesAlert;
 use Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository;
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\Persistence\ManagerRegistry;
 
 
@@ -57,47 +60,166 @@ class OutagesAlertsRepository extends ServiceEntityRepository
      * @param string|null $relatedCode
      * @return mixed
      */
+    /**
+     * Stream matching alerts from PostgreSQL without Doctrine UnitOfWork overhead.
+     *
+     * @param integer $from
+     * @param integer $until
+     * @param string|null $entityType
+     * @param string|null $entityCode
+     * @param string|null $datasource
+     * @param string|null $relatedType
+     * @param string|null $relatedCode
+     * @param int|null $extwindow
+     * @param string[] $ignoredMethods Methods to exclude in SQL (from *.method patterns)
+     * @return \Generator|OutagesAlert[]
+     */
+    public function iterateAlerts(
+        $from, $until,
+        ?string $entityType, ?string $entityCode, ?string $datasource=null,
+        ?string $relatedType=null, ?string $relatedCode=null,
+        ?int $extwindow=0, array $ignoredMethods=[], bool $orderByEntity=false): \Generator
+    {
+        $conn = $this->getEntityManager()->getConnection();
+
+        $conditions = [];
+        $params = [];
+        $types = [];
+
+        if ($from) {
+            $conditions[] = 'a.time >= :from';
+            $params['from'] = (int)$from - $extwindow;
+        }
+        if ($until) {
+            $conditions[] = 'a.time <= :until';
+            $params['until'] = (int)$until + $extwindow;
+        }
+        if ($datasource) {
+            $conditions[] = 'a.fqid LIKE :datasource';
+            $params['datasource'] = '%' . $datasource . '%';
+        }
+        if (!empty($ignoredMethods)) {
+            $conditions[] = 'a.method NOT IN (:ignoredMethods)';
+            $params['ignoredMethods'] = $ignoredMethods;
+            $types['ignoredMethods'] = ArrayParameterType::STRING;
+        }
+        if (isset($entityType)) {
+            $conditions[] = 'a.meta_type = :metaType';
+            $params['metaType'] = $entityType;
+        }
+        if (isset($entityCode)) {
+            $conditions[] = 'a.meta_code IN (:codes)';
+            $params['codes'] = explode(',', $entityCode);
+            $types['codes'] = ArrayParameterType::STRING;
+        }
+        if (isset($relatedType) || isset($relatedCode)) {
+            $relConditions = ['r.from_id = m.id'];
+            if (isset($relatedType)) {
+                $relConditions[] = 'omt.type = :relatedType';
+                $params['relatedType'] = $relatedType;
+            }
+            if (isset($relatedCode)) {
+                $relConditions[] = 'om.code = :relatedCode';
+                $params['relatedCode'] = $relatedCode;
+            }
+            $conditions[] = 'EXISTS ('
+                . 'SELECT 1 FROM mddb_entity_relationship r '
+                . 'INNER JOIN mddb_entity om ON om.id = r.to_id '
+                . 'INNER JOIN mddb_entity_type omt ON om.type_id = omt.id '
+                . 'WHERE ' . implode(' AND ', $relConditions)
+                . ')';
+        }
+
+        $sql = 'SELECT '
+            . 'a.id, a.fqid, a.name, a.query_time, a.time, a.level, a.method, '
+            . 'a.condition, a.value, a.history_value, a.meta_type, a.meta_code, '
+            . 'm.id AS meta_id, m.code AS m_code, m.name AS m_name, '
+            . 'mt.id AS mt_id, mt.type AS mt_type '
+            . 'FROM watchtower_alert a '
+            . 'INNER JOIN mddb_entity m ON a.meta_code = m.code '
+            . 'INNER JOIN mddb_entity_type mt ON m.type_id = mt.id AND mt.type = a.meta_type';
+
+        if (!empty($conditions)) {
+            $sql .= ' WHERE ' . implode(' AND ', $conditions);
+        }
+
+        $sql .= $orderByEntity
+            ? ' ORDER BY a.meta_type ASC, a.meta_code ASC, a.time ASC'
+            : ' ORDER BY a.time ASC';
+
+        $result = $conn->executeQuery($sql, $params, $types);
+
+        // Hydrate lightweight objects outside Doctrine's UnitOfWork and reuse
+        // MetadataEntity/MetadataEntityType instances to keep memory low.
+        $entities = [];
+        $entityTypes = [];
+
+        try {
+            foreach ($result->iterateAssociative() as $row) {
+                $typeId = (int)$row['mt_id'];
+                if (!isset($entityTypes[$typeId])) {
+                    $type = new MetadataEntityType();
+                    $type->setId($typeId);
+                    $type->setType($row['mt_type']);
+                    $entityTypes[$typeId] = $type;
+                }
+
+                $metaId = (int)$row['meta_id'];
+                if (!isset($entities[$metaId])) {
+                    $entity = new MetadataEntity();
+                    $entity->setId($metaId);
+                    $entity->setCode($row['m_code']);
+                    if ($row['m_name'] !== null) {
+                        $entity->setName($row['m_name']);
+                    }
+                    $entity->setType($entityTypes[$typeId]);
+                    $entities[$metaId] = $entity;
+                }
+
+                $alert = new OutagesAlert();
+                $alert->setId((int)$row['id']);
+                $alert->setFqid($row['fqid']);
+                $alert->setName($row['name']);
+                $alert->setQueryTime((int)$row['query_time']);
+                $alert->setTime((int)$row['time']);
+                $alert->setLevel($row['level']);
+                $alert->setMethod($row['method']);
+                if ($row['condition'] !== null) {
+                    $alert->setCondition($row['condition']);
+                }
+                $alert->setValue((float)$row['value']);
+                $alert->setHistoryValue((float)$row['history_value']);
+                $alert->setMetaType($row['meta_type']);
+                $alert->setMetaCode($row['meta_code']);
+                $alert->setEntity($entities[$metaId]);
+
+                yield $alert;
+            }
+        } finally {
+            $result->free();
+        }
+    }
+
+    /**
+     * @param integer $from
+     * @param integer $until
+     * @param string|null $entityType
+     * @param string|null $entityCode
+     * @param string|null $datasource
+     * @param string|null $relatedType
+     * @param string|null $relatedCode
+     * @param int|null $extwindow
+     * @return OutagesAlert[]
+     */
     public function findAlerts(
         $from, $until,
         ?string $entityType, ?string $entityCode, ?string $datasource=null,
         ?string $relatedType=null, ?string $relatedCode=null,
         ?int $extwindow=0)
     {
-        $qb = $this->createQueryBuilder('a');
-        $qb->orderBy('a.time', 'ASC');
-
-        /* temporary -- skip S-ARIMA alerts for now */
-        #$qb->andWhere('a.method != \'sarima\'');
-
-        if ($from) {
-            $qb->andWhere('a.time >= :from')->setParameter('from',
-                (int)$from - $extwindow);
-        }
-        if ($until) {
-            $qb->andWhere('a.time <= :until')->setParameter('until',
-                (int)$until + $extwindow);
-        }
-        if ($datasource){
-            $qb->andWhere('a.fqid LIKE :datasource')->setParameter('datasource', "%".$datasource."%");
-        }
-        if (isset($entityType)) {
-            $qb->andWhere('a.metaType = :metaType')
-                ->setParameter('metaType', $entityType);
-        }
-        if (isset($entityCode)) {
-            $codes = explode(",", $entityCode);
-            $qb->andWhere('a.metaCode IN (:codes)')
-                ->setParameter('codes', $codes);
-        }
-        if (isset($relatedType)) {
-            $qb->andWhere('a.relatedType = :relatedType')
-                ->setParameter('relatedType', $relatedType);
-        }
-        if (isset($relatedCode)) {
-            $qb->andWhere('a.relatedCode = :relatedCode')
-                ->setParameter('relatedCode', $relatedCode);
-        }
-
-        return $qb->getQuery()->getResult();
+        return iterator_to_array($this->iterateAlerts(
+            $from, $until, $entityType, $entityCode, $datasource,
+            $relatedType, $relatedCode, $extwindow
+        ), false);
     }
 }

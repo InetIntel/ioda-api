@@ -110,43 +110,45 @@ class OutagesBackend
         $step = $this->findStep($from, $until, $maxPoints);
 
         $values = [];
-        $cur_event_index = 0;
+        $eventCount = count($events);
+        $nextEventIndex = 0;
+        $activeEvents = [];
+        $pastNonOverlappingCount = 0;
         $cur_time = $from;
+
         // loop through all steps in the range
-        while(true){
+        while($cur_time <= $until + $step){
+            $stepEnd = $cur_time + $step;
 
-            // break the loop if we step out of the range
-            if($cur_time>$until+$step){
-                break;
+            // Advance pointer to include events that start on or before $stepEnd
+            while($nextEventIndex < $eventCount && $events[$nextEventIndex]->getFrom() <= $stepEnd){
+                $activeEvents[] = $events[$nextEventIndex];
+                $nextEventIndex++;
             }
 
-            // find out all events that overlaps in range [$cur_time, $cur_time+$step)
-            // and use the maximum score for the score of this range.
-            $scores = [];
-            foreach($events as $event){
-                if($event->getFrom()>$cur_time+$step){
-                    break;
-                }
-                if($this->isEventOverlapsRange($cur_time, $cur_time+$step, $event)){
-                    $scores[] = $event->getScore();
+            // Retire events that ended on or before $cur_time and collect active scores
+            $remainingActive = [];
+            $activeScores = [];
+            foreach($activeEvents as $event){
+                if($event->getUntil() <= $cur_time){
+                    $pastNonOverlappingCount++;
                 } else {
-                    $scores[]=0;
+                    $remainingActive[] = $event;
+                    $activeScores[] = $event->getScore();
                 }
             }
+            $activeEvents = $remainingActive;
 
-            if(empty($scores)){
+            $totalSeen = $pastNonOverlappingCount + count($activeScores);
+            if($totalSeen === 0){
                 $rangeScore = 0;
+            } else if($method == "multiply"){
+                $rangeScore = ($pastNonOverlappingCount > 0) ? 0 : array_product($activeScores);
+            } else if($method == "mean"){
+                $rangeScore = round(array_sum($activeScores) / $totalSeen);
             } else {
-                if($method=="max"){
-                    $rangeScore = max($scores);
-                } else if ($method=="multiply"){
-                    $rangeScore = array_product($scores);
-                } else if ($method=="mean"){
-                    $rangeScore = round(array_sum($scores)/count($scores));
-                } else {
-                    // default to max
-                    $rangeScore = max($scores);
-                }
+                // "max" or default
+                $rangeScore = empty($activeScores) ? 0 : max($activeScores);
             }
 
             $values[] = $rangeScore;
@@ -183,8 +185,8 @@ class OutagesBackend
     {
 
         // build events
-        $alerts = $this->alertsService->findAlerts($from, $until, $entityType, $entityCode, null, null, 0, null, null, null, 1209600);
-        $events = $this->eventsService->buildEventsObjects($alerts, false, "ioda", $from, $until, null, false, null, "time", "asc");
+        $alerts = $this->alertsService->iterateAlerts($from, $until, $entityType, $entityCode, null, 0, null, null, null, 1209600, true);
+        $events = $this->eventsService->buildEventsObjectsFromStream($alerts, false, "ioda", $from, $until, null, false, null, "time", "asc", true);
         $eventsGroups = $this->eventsService->groupEventsByEntity($events);
 
         $entities = $this->entitiesSerivce->search($entityType, $entityCode);
