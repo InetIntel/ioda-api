@@ -46,19 +46,45 @@ namespace App\Service;
 
 use App\Entity\DataEraEntity;
 use App\Repository\DataErasRepository;
+use Symfony\Contracts\Cache\CacheInterface;
+use Symfony\Contracts\Cache\ItemInterface;
 
 class DataErasService {
-    private $repo;
+    const CACHE_TTL = 3600; // 1 hour
 
-    public function __construct(DataErasRepository $erasRepo)
+    private $repo;
+    private $cache;
+
+    public function __construct(DataErasRepository $erasRepo, CacheInterface $cache)
     {
         $this->repo = $erasRepo;
+        $this->cache = $cache;
     }
 
     public function getEras($datasource, $entitytype, $from, $until)
     {
-        return $this->repo->findErasForTimeRange($datasource,
-                $entitytype, $from, $until);
+        if ($from <= 0) {
+            return [];
+        }
+
+        $cacheKey = 'data_eras_' . sha1(strtolower($datasource) . '|' . strtolower($entitytype));
+        $allEras = $this->cache->get($cacheKey, function (ItemInterface $item) use ($datasource, $entitytype) {
+            $item->expiresAfter(self::CACHE_TTL);
+            return $this->repo->findAllErasForDatasourceAndType((string)$datasource, (string)$entitytype);
+        });
+
+        $matching = [];
+        foreach ($allEras as $era) {
+            $s = $era->getStartTime();
+            $e = $era->getEndTime();
+            if (($s <= $from && ($e > $from || $e < 0)) ||
+                ($s < $until && ($e > $until || $e < 0)) ||
+                ($s <= $from && $e > $until)) {
+                $matching[] = $era;
+            }
+        }
+
+        return $matching;
     }
 }
 
