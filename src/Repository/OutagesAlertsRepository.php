@@ -39,7 +39,7 @@ use App\Entity\MetadataEntity;
 use App\Entity\MetadataEntityType;
 use App\Entity\OutagesAlert;
 use Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository;
-use Doctrine\ORM\Query\ResultSetMappingBuilder;
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\Persistence\ManagerRegistry;
 
 
@@ -66,17 +66,11 @@ class OutagesAlertsRepository extends ServiceEntityRepository
         ?string $relatedType=null, ?string $relatedCode=null,
         ?int $extwindow=0)
     {
-        $em = $this->getEntityManager();
-        $rsm = new ResultSetMappingBuilder($em, ResultSetMappingBuilder::COLUMN_RENAMING_INCREMENT);
-        $rsm->addRootEntityFromClassMetadata(OutagesAlert::class, 'a');
-        $rsm->addJoinedEntityFromClassMetadata(MetadataEntity::class, 'm', 'a', 'entity');
-        $rsm->addJoinedEntityFromClassMetadata(MetadataEntityType::class, 'mt', 'm', 'type');
-
-        // watchtower_alert does not have a meta_id column; m.id provides it.
-        $selectClause = str_replace('a.meta_id AS ', 'm.id AS ', $rsm->generateSelectClause());
+        $conn = $this->getEntityManager()->getConnection();
 
         $conditions = [];
         $params = [];
+        $types = [];
 
         if ($from) {
             $conditions[] = 'a.time >= :from';
@@ -97,6 +91,7 @@ class OutagesAlertsRepository extends ServiceEntityRepository
         if (isset($entityCode)) {
             $conditions[] = 'a.meta_code IN (:codes)';
             $params['codes'] = explode(',', $entityCode);
+            $types['codes'] = ArrayParameterType::STRING;
         }
         if (isset($relatedType) || isset($relatedCode)) {
             $relConditions = ['r.from_id = m.id'];
@@ -116,7 +111,11 @@ class OutagesAlertsRepository extends ServiceEntityRepository
                 . ')';
         }
 
-        $sql = 'SELECT ' . $selectClause . ' '
+        $sql = 'SELECT '
+            . 'a.id, a.fqid, a.name, a.query_time, a.time, a.level, a.method, '
+            . 'a.condition, a.value, a.history_value, a.meta_type, a.meta_code, '
+            . 'm.id AS meta_id, m.code AS m_code, m.name AS m_name, '
+            . 'mt.id AS mt_id, mt.type AS mt_type '
             . 'FROM watchtower_alert a '
             . 'INNER JOIN mddb_entity m ON a.meta_code = m.code '
             . 'INNER JOIN mddb_entity_type mt ON m.type_id = mt.id AND mt.type = a.meta_type';
@@ -127,9 +126,55 @@ class OutagesAlertsRepository extends ServiceEntityRepository
 
         $sql .= ' ORDER BY a.time ASC';
 
-        $query = $em->createNativeQuery($sql, $rsm);
-        $query->setParameters($params);
+        $result = $conn->executeQuery($sql, $params, $types);
 
-        return $query->getResult();
+        // Hydrate lightweight objects outside Doctrine's UnitOfWork and reuse
+        // MetadataEntity/MetadataEntityType instances to keep memory low.
+        $alerts = [];
+        $entities = [];
+        $entityTypes = [];
+
+        foreach ($result->iterateAssociative() as $row) {
+            $typeId = (int)$row['mt_id'];
+            if (!isset($entityTypes[$typeId])) {
+                $type = new MetadataEntityType();
+                $type->setId($typeId);
+                $type->setType($row['mt_type']);
+                $entityTypes[$typeId] = $type;
+            }
+
+            $metaId = (int)$row['meta_id'];
+            if (!isset($entities[$metaId])) {
+                $entity = new MetadataEntity();
+                $entity->setId($metaId);
+                $entity->setCode($row['m_code']);
+                if ($row['m_name'] !== null) {
+                    $entity->setName($row['m_name']);
+                }
+                $entity->setType($entityTypes[$typeId]);
+                $entities[$metaId] = $entity;
+            }
+
+            $alert = new OutagesAlert();
+            $alert->setId((int)$row['id']);
+            $alert->setFqid($row['fqid']);
+            $alert->setName($row['name']);
+            $alert->setQueryTime((int)$row['query_time']);
+            $alert->setTime((int)$row['time']);
+            $alert->setLevel($row['level']);
+            $alert->setMethod($row['method']);
+            if ($row['condition'] !== null) {
+                $alert->setCondition($row['condition']);
+            }
+            $alert->setValue((float)$row['value']);
+            $alert->setHistoryValue((float)$row['history_value']);
+            $alert->setMetaType($row['meta_type']);
+            $alert->setMetaCode($row['meta_code']);
+            $alert->setEntity($entities[$metaId]);
+
+            $alerts[] = $alert;
+        }
+
+        return $alerts;
     }
 }
