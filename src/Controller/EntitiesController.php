@@ -72,6 +72,7 @@
 
 namespace App\Controller;
 
+use App\Repository\EntitiesRepository;
 use App\Service\MetadataEntitiesService;
 use App\Response\Envelope;
 use App\Response\RequestParameter;
@@ -83,6 +84,8 @@ use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Annotation\Route;
 use Symfony\Component\Serializer\SerializerInterface;
+use Symfony\Contracts\Cache\CacheInterface;
+use Symfony\Contracts\Cache\ItemInterface;
 use App\Entity\MetadataEntity;
 use App\Entity\MetadataEntityType;
 
@@ -193,7 +196,8 @@ class EntitiesController extends ApiController
     public function lookup(
         Request $request,
         SerializerInterface $serializer,
-        MetadataEntitiesService $service
+        MetadataEntitiesService $service,
+        CacheInterface $cache
     ){
         $env = new Envelope('entities.lookup',
             'query',
@@ -252,40 +256,51 @@ class EntitiesController extends ApiController
             $env->setError($ex->getMessage());
             return $this->json($env, 400);
         }
-        $entity = $service->search($entityType, $entityCode, $search, $limit, $page, true, $relatedTo[0], $relatedTo[1]);
-        // $entity = $service->lookup($entityType, $entityCode, $relatedTo[0], $relatedTo[1], $limit);
+        $keyParams = [$entityType, $entityCode, $search, $limit, $page, $relatedTo[0], $relatedTo[1]];
+        $cacheKey = 'entities_query_' . sha1(json_encode($keyParams));
 
-        /* Mildly dirty hack added by Shane to provide a "default"
-         * name for ASNs which don't have entries in the AS2org
-         * dataset. This is a much better alternative than just erroring
-         * when we don't have usable metadata.
-         *
-         * Note: the ID numbers here are irrelevant and not used at all.
-         * They're normally sequenced IDs from the metadata rows in the
-         * postgres database, but I'm just making sure they are set to
-         * something in case some other code requires them to be set.
-         */
-	if ($entity == null && $entityType == "asn") {
-	    if ($entityCode == null) {
-		$entity = [];
-	    } else {
-                $defaultAsn = new MetadataEntity();
-                $defaultAsnMetatype = new MetadataEntityType();
+        $json = $cache->get($cacheKey, function (ItemInterface $item) use (
+            $service, $env, $entityType, $entityCode, $search, $limit, $page, $relatedTo
+        ) {
+            $item->expiresAfter(EntitiesRepository::METADATA_DATA_CACHE_TIMEOUT);
 
-                $defaultAsnMetatype->setId(8);
-                $defaultAsnMetatype->setType("asn");
-                $defaultAsn->setCode($entityCode);
-                $defaultAsn->setName(sprintf("AS%d", $entityCode));
-                $defaultAsn->setId(1001);
-                $defaultAsn->setType($defaultAsnMetatype);
-                $defaultAsn->setFQID(sprintf("asn.%d", $entityCode));
-                $defaultAsn->setIpCount(0);
+            $entity = $service->search($entityType, $entityCode, $search, $limit, $page, true, $relatedTo[0], $relatedTo[1]);
+            // $entity = $service->lookup($entityType, $entityCode, $relatedTo[0], $relatedTo[1], $limit);
 
-		$entity = [$defaultAsn];
-	    }
-        }
+            /* Mildly dirty hack added by Shane to provide a "default"
+             * name for ASNs which don't have entries in the AS2org
+             * dataset. This is a much better alternative than just erroring
+             * when we don't have usable metadata.
+             *
+             * Note: the ID numbers here are irrelevant and not used at all.
+             * They're normally sequenced IDs from the metadata rows in the
+             * postgres database, but I'm just making sure they are set to
+             * something in case some other code requires them to be set.
+             */
+            if ($entity == null && $entityType == "asn") {
+                if ($entityCode == null) {
+                    $entity = [];
+                } else {
+                    $defaultAsn = new MetadataEntity();
+                    $defaultAsnMetatype = new MetadataEntityType();
 
-        $env->setData($entity);
-        return $this->json($env);
+                    $defaultAsnMetatype->setId(8);
+                    $defaultAsnMetatype->setType("asn");
+                    $defaultAsn->setCode($entityCode);
+                    $defaultAsn->setName(sprintf("AS%d", $entityCode));
+                    $defaultAsn->setId(1001);
+                    $defaultAsn->setType($defaultAsnMetatype);
+                    $defaultAsn->setFQID(sprintf("asn.%d", $entityCode));
+                    $defaultAsn->setIpCount(0);
+
+                    $entity = [$defaultAsn];
+                }
+            }
+
+            $env->setData($entity);
+            return $this->json($env)->getContent();
+        });
+
+        return new JsonResponse($json, 200, [], true);
     }
 }
