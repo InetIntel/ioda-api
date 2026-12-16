@@ -65,75 +65,85 @@ class OutagesAlertsService
         $this->datasourceService = $datasourceService;
     }
 
-    private function filterIgnoredAlerts(array &$alerts, ?string $ignoreMethods): array
+    /**
+     * Extract wildcard method names (*.method) that can be pushed down to SQL.
+     *
+     * @return string[]
+     */
+    private function extractSqlIgnoredMethods(?string $ignoreMethods): array
     {
-        $res = [];
-
-	if ($ignoreMethods != null) {
-            $methods = explode(",", $ignoreMethods);
-	} else {
-	    return $alerts;
-	}
-
-	foreach($alerts as $al) {
-	    $al->setDatasource($this->datasourceService->fqidToDatasourceName($al->getFqid()));
-
-	    $lookup = $al->getDatasource() . "." . $al->getMethod();
-            if (in_array($lookup, $methods)) {
-                continue;
-	    }
-
-            if (in_array($al->getDatasource() . ".*", $methods)) {
-                continue;
-            }
-            if (in_array("*." . $al->getMethod(), $methods)) {
-                continue;
-            }
-            array_push($res, $al);
+        if ($ignoreMethods === null || $ignoreMethods === '') {
+            return [];
         }
-        return $res;
+
+        $sqlMethods = [];
+        foreach (explode(",", $ignoreMethods) as $pattern) {
+            if (strpos($pattern, '*.') === 0) {
+                $sqlMethods[] = substr($pattern, 2);
+            }
+        }
+        return array_values(array_unique($sqlMethods));
+    }
+
+    private function isAlertIgnored(OutagesAlert $al, array $ignorePatterns): bool
+    {
+        $ds = $al->getDatasource();
+        if ($ds === null) {
+            $ds = $this->datasourceService->fqidToDatasourceName($al->getFqid());
+            $al->setDatasource($ds);
+        }
+
+        $lookup = $ds . "." . $al->getMethod();
+        if (in_array($lookup, $ignorePatterns, true)) {
+            return true;
+        }
+        if (in_array($ds . ".*", $ignorePatterns, true)) {
+            return true;
+        }
+        if (in_array("*." . $al->getMethod(), $ignorePatterns, true)) {
+            return true;
+        }
+        return false;
     }
 
     /**
-     * @param OutagesAlert[] $alerts
-     *
-     * @return OutagesAlert[]
-     *
-     * This function takes a series of alerts, groups them by fqid, meta
-     * type/code, and then coalesces adjacent alerts based on the following
-     * criteria:
-     *  - if the alert level is the same as the previous alert, drop
-     *  - if the alert level is a transition from "critical" -> !"normal", drop
-     * That is, the only allowed transitions are:
-     *   N->W[->C], N->C, C->N
+     * Filter and squash a stream of alerts, stopping early once $maxResults
+     * squashed alerts have been collected.
      */
-    private function squashAlerts(&$alerts)
-    {
-        $squashed = [];
-        $currentLevel = [];
+    private function collectAlerts(
+        iterable $stream,
+        array $ignorePatterns,
+        array &$currentLevel,
+        array &$squashed,
+        ?int $maxResults
+    ): void {
+        foreach ($stream as $alert) {
+            $alert->setDatasource($this->datasourceService->fqidToDatasourceName($alert->getFqid()));
 
-        foreach ($alerts as &$alert) {
+            if (!empty($ignorePatterns) && $this->isAlertIgnored($alert, $ignorePatterns)) {
+                continue;
+            }
+
             $alertId = $alert->getFqid() . $alert->getMetaType() . $alert->getMetaCode();
-	    $alert->setDatasource($this->datasourceService->fqidToDatasourceName($alert->getFqid()));
-
             $level = $alert->getLevel();
 
             if (!array_key_exists($alertId, $currentLevel)) {
                 $currentLevel[$alertId] = $level;
                 $squashed[] = $alert;
-                continue;
+            } else {
+                $cl = $currentLevel[$alertId];
+                if (($cl == "critical" && $level == "normal") ||
+                    ($cl != "critical" && $cl != $level)) {
+                    // N->W[->C], N->C, C->N
+                    $currentLevel[$alertId] = $level;
+                    $squashed[] = $alert;
+                }
             }
-            $cl = $currentLevel[$alertId];
-            if (($cl == "critical" && $level == "normal") ||
-                ($cl != "critical" && $cl != $level)) {
-                // N->W[->C], N->C, C->N
-                $currentLevel[$alertId] = $level;
-                $squashed[] = $alert;
-                continue;
+
+            if ($maxResults !== null && count($squashed) >= $maxResults) {
+                break;
             }
         }
-
-        return $squashed;
     }
 
     /**
@@ -147,7 +157,6 @@ class OutagesAlertsService
      * @param null $relatedType
      * @param null $relatedCode
      * @param null $ignoreMethods
-     * @param null $ignoreSources
      * @param int $extendWindow
      * @return OutagesAlert[]
      */
@@ -158,33 +167,42 @@ class OutagesAlertsService
             )
     {
         // find alerts, already sorted by time
+        $pageNum = (int)($page ?? 0);
+        $maxResults = $limit ? (int)$limit * ($pageNum + 1) : null;
+        $ignorePatterns = ($ignoreMethods !== null && $ignoreMethods !== '') ? explode(",", $ignoreMethods) : [];
+        $sqlIgnoredMethods = $this->extractSqlIgnoredMethods($ignoreMethods);
 
         $alerts = [];
-        if($relatedType!=null){
+        $currentLevel = [];
+
+        if ($relatedType != null) {
             $entities = $this->metadataService->search($entityType, $entityCode, null, null, $page, false, $relatedType, $relatedCode);
             $codes = [];
-            foreach($entities as $entity) {
+            foreach ($entities as $entity) {
                 $codes[] = $entity->getCode();
             }
             $code_chunks = array_chunk($codes, 1000, true);
-            foreach($code_chunks as $code_chunk) {
-		$alerts = array_merge($alerts, $this->repo->findAlerts($from, $until, $entityType, implode(",", $code_chunk), $datasource, null, null, $extendWindow));
-                $alerts = $this->filterIgnoredAlerts($alerts, $ignoreMethods);
-                $alerts = $this->squashAlerts($alerts);
-                if($limit && count($alerts)>$limit){
+            foreach ($code_chunks as $code_chunk) {
+                $stream = $this->repo->iterateAlerts(
+                    $from, $until, $entityType, implode(",", $code_chunk),
+                    $datasource, null, null, $extendWindow, $sqlIgnoredMethods
+                );
+                $this->collectAlerts($stream, $ignorePatterns, $currentLevel, $alerts, $maxResults);
+                if ($maxResults !== null && count($alerts) >= $maxResults) {
                     break;
                 }
             }
         } else {
-            $alerts = $this->repo->findAlerts($from, $until, $entityType, $entityCode, $datasource, $relatedType, $relatedCode, $extendWindow);
-            $alerts = $this->filterIgnoredAlerts($alerts, $ignoreMethods);
-            // squash alerts
-            $alerts = $this->squashAlerts($alerts);
+            $stream = $this->repo->iterateAlerts(
+                $from, $until, $entityType, $entityCode,
+                $datasource, $relatedType, $relatedCode, $extendWindow, $sqlIgnoredMethods
+            );
+            $this->collectAlerts($stream, $ignorePatterns, $currentLevel, $alerts, $maxResults);
         }
 
         if ($limit) {
             // paginate
-            $alerts = array_slice($alerts, $limit*$page, $limit);
+            $alerts = array_slice($alerts, (int)$limit * $pageNum, (int)$limit);
         }
 
         return $alerts;

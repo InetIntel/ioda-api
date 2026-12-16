@@ -93,6 +93,8 @@ use Symfony\Component\Serializer\SerializerInterface;
  */
 class OutagesController extends ApiController
 {
+    const MAX_LIMIT = 5000;
+
     private function parseTimestampParameter($text){
         if (ctype_digit($text)) { // text is positive integer
             if ($text <= '2147483647') { // for sql Integer type
@@ -190,7 +192,7 @@ class OutagesController extends ApiController
             );
         }
 
-        if(isset($extendWindow) && $limit<0){
+        if(isset($extendWindow) && $extendWindow<0){
             throw new \InvalidArgumentException(
                 sprintf("extendWindow must not be a negative number")
             );
@@ -199,6 +201,12 @@ class OutagesController extends ApiController
         if(isset($limit) && $limit<=0){
             throw new \InvalidArgumentException(
                 sprintf("limit must be greater than 0")
+            );
+        }
+
+        if(isset($limit) && $limit > self::MAX_LIMIT){
+            throw new \InvalidArgumentException(
+                sprintf("limit must not exceed %d", self::MAX_LIMIT)
             );
         }
 
