@@ -115,7 +115,7 @@ class OutagesAlertsService
         $from, $until, $entityType, $entityCode,
         $datasource, $page=0,
         $relatedType=null, $relatedCode=null, $ignoreMethods=null,
-        $extendWindow=0
+        $extendWindow=0, bool $orderByEntity=false
     ): \Generator {
         $ignorePatterns = ($ignoreMethods !== null && $ignoreMethods !== '') ? explode(",", $ignoreMethods) : [];
         $sqlIgnoredMethods = $this->extractSqlIgnoredMethods($ignoreMethods);
@@ -131,16 +131,16 @@ class OutagesAlertsService
             foreach ($code_chunks as $code_chunk) {
                 $stream = $this->repo->iterateAlerts(
                     $from, $until, $entityType, implode(",", $code_chunk),
-                    $datasource, null, null, $extendWindow, $sqlIgnoredMethods
+                    $datasource, null, null, $extendWindow, $sqlIgnoredMethods, $orderByEntity
                 );
-                yield from $this->filterAndSquashStream($stream, $ignorePatterns, $currentLevel);
+                yield from $this->filterAndSquashStream($stream, $ignorePatterns, $currentLevel, $orderByEntity);
             }
         } else {
             $stream = $this->repo->iterateAlerts(
                 $from, $until, $entityType, $entityCode,
-                $datasource, $relatedType, $relatedCode, $extendWindow, $sqlIgnoredMethods
+                $datasource, $relatedType, $relatedCode, $extendWindow, $sqlIgnoredMethods, $orderByEntity
             );
-            yield from $this->filterAndSquashStream($stream, $ignorePatterns, $currentLevel);
+            yield from $this->filterAndSquashStream($stream, $ignorePatterns, $currentLevel, $orderByEntity);
         }
     }
 
@@ -150,9 +150,20 @@ class OutagesAlertsService
     private function filterAndSquashStream(
         iterable $stream,
         array $ignorePatterns,
-        array &$currentLevel
+        array &$currentLevel,
+        bool $orderByEntity = false
     ): \Generator {
+        $lastEntityKey = null;
+
         foreach ($stream as $alert) {
+            if ($orderByEntity) {
+                $entityKey = $alert->getMetaType() . $alert->getMetaCode();
+                if ($entityKey !== $lastEntityKey) {
+                    $currentLevel = [];
+                    $lastEntityKey = $entityKey;
+                }
+            }
+
             $alert->setDatasource($this->datasourceService->fqidToDatasourceName($alert->getFqid()));
 
             if (!empty($ignorePatterns) && $this->isAlertIgnored($alert, $ignorePatterns)) {

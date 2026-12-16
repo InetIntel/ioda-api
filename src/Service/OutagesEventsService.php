@@ -312,46 +312,90 @@ class OutagesEventsService
      *
      * @return OutagesSummary[]
      */
-    public function buildEventsSummaryFromStream(iterable $alerts, $from, $until, $limit, $page=0, $orderByAttr="score", $orderByOrder="asc"): array
+    public function buildEventsSummaryFromStream(iterable $alerts, $from, $until, $limit, $page=0, $orderByAttr="score", $orderByOrder="asc", bool $groupedByEntity=false): array
     {
         $meritCutoff = $from - (3 * 24 * 60 * 60);
         if ($orderByAttr == "time") {
             $orderByAttr = "score";
         }
 
-        $eventsByEntity = [];
-        $curEventsByEntity = [];
-        $entities = [];
-
-        foreach ($alerts as $a) {
-            $entityKey = $a->getMetaType() . $a->getMetaCode();
-            if (!array_key_exists($entityKey, $eventsByEntity)) {
-                $eventsByEntity[$entityKey] = [];
-                $curEventsByEntity[$entityKey] = [];
-                $entities[$entityKey] = $a->getEntity();
-            }
-            $this->processAlertIntoEventMap(
-                $a, $from, $until,
-                $eventsByEntity[$entityKey],
-                $curEventsByEntity[$entityKey],
-                false
-            );
-        }
-
         $res = [];
-        foreach (array_keys($eventsByEntity) as $entityKey) {
-            $this->finalizeOpenEvents($until, $eventsByEntity[$entityKey], $curEventsByEntity[$entityKey]);
-            $eventmap = array_filter($eventsByEntity[$entityKey]);
-            unset($eventsByEntity[$entityKey], $curEventsByEntity[$entityKey]);
 
-            if ($eventmap) {
-                $scores = $this->computeSummaryScores($eventmap, $meritCutoff, false);
-                $res[] = new OutagesSummary($scores, $entities[$entityKey], $this->countEventsFromMap($eventmap));
+        if ($groupedByEntity) {
+            $currentEntityKey = null;
+            $currentEntity = null;
+            $currentEvents = [];
+            $currentCurEvents = [];
+
+            foreach ($alerts as $a) {
+                $entityKey = $a->getMetaType() . $a->getMetaCode();
+                if ($currentEntityKey !== null && $entityKey !== $currentEntityKey) {
+                    $this->appendSummaryForEntity(
+                        $res, $currentEntity, $currentEvents, $currentCurEvents,
+                        $until, $meritCutoff
+                    );
+                    $currentEvents = [];
+                    $currentCurEvents = [];
+                }
+                $currentEntityKey = $entityKey;
+                $currentEntity = $a->getEntity();
+                $this->processAlertIntoEventMap(
+                    $a, $from, $until, $currentEvents, $currentCurEvents, false
+                );
             }
-            unset($entities[$entityKey]);
+
+            if ($currentEntityKey !== null) {
+                $this->appendSummaryForEntity(
+                    $res, $currentEntity, $currentEvents, $currentCurEvents,
+                    $until, $meritCutoff
+                );
+            }
+        } else {
+            $eventsByEntity = [];
+            $curEventsByEntity = [];
+            $entities = [];
+
+            foreach ($alerts as $a) {
+                $entityKey = $a->getMetaType() . $a->getMetaCode();
+                if (!array_key_exists($entityKey, $eventsByEntity)) {
+                    $eventsByEntity[$entityKey] = [];
+                    $curEventsByEntity[$entityKey] = [];
+                    $entities[$entityKey] = $a->getEntity();
+                }
+                $this->processAlertIntoEventMap(
+                    $a, $from, $until,
+                    $eventsByEntity[$entityKey],
+                    $curEventsByEntity[$entityKey],
+                    false
+                );
+            }
+
+            foreach (array_keys($eventsByEntity) as $entityKey) {
+                $this->appendSummaryForEntity(
+                    $res, $entities[$entityKey], $eventsByEntity[$entityKey],
+                    $curEventsByEntity[$entityKey], $until, $meritCutoff
+                );
+                unset($eventsByEntity[$entityKey], $curEventsByEntity[$entityKey], $entities[$entityKey]);
+            }
         }
 
         return $this->sortAndSliceSummaries($res, $limit, $page, $orderByAttr, $orderByOrder);
+    }
+
+    private function appendSummaryForEntity(
+        array &$res,
+        $entity,
+        array &$events,
+        array &$curEvents,
+        $until,
+        int $meritCutoff
+    ): void {
+        $this->finalizeOpenEvents($until, $events, $curEvents);
+        $eventmap = array_filter($events);
+        if ($eventmap) {
+            $scores = $this->computeSummaryScores($eventmap, $meritCutoff, false);
+            $res[] = new OutagesSummary($scores, $entity, $this->countEventsFromMap($eventmap));
+        }
     }
 
     /**

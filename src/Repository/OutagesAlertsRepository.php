@@ -78,7 +78,7 @@ class OutagesAlertsRepository extends ServiceEntityRepository
         $from, $until,
         ?string $entityType, ?string $entityCode, ?string $datasource=null,
         ?string $relatedType=null, ?string $relatedCode=null,
-        ?int $extwindow=0, array $ignoredMethods=[]): \Generator
+        ?int $extwindow=0, array $ignoredMethods=[], bool $orderByEntity=false): \Generator
     {
         $conn = $this->getEntityManager()->getConnection();
 
@@ -143,7 +143,9 @@ class OutagesAlertsRepository extends ServiceEntityRepository
             $sql .= ' WHERE ' . implode(' AND ', $conditions);
         }
 
-        $sql .= ' ORDER BY a.time ASC';
+        $sql .= $orderByEntity
+            ? ' ORDER BY a.meta_type ASC, a.meta_code ASC, a.time ASC'
+            : ' ORDER BY a.time ASC';
 
         $result = $conn->executeQuery($sql, $params, $types);
 
