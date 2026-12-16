@@ -35,8 +35,11 @@
 
 namespace App\Repository;
 
+use App\Entity\MetadataEntity;
+use App\Entity\MetadataEntityType;
 use App\Entity\OutagesAlert;
 use Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository;
+use Doctrine\ORM\Query\ResultSetMappingBuilder;
 use Doctrine\Persistence\ManagerRegistry;
 
 
@@ -63,41 +66,70 @@ class OutagesAlertsRepository extends ServiceEntityRepository
         ?string $relatedType=null, ?string $relatedCode=null,
         ?int $extwindow=0)
     {
-        $qb = $this->createQueryBuilder('a');
-        $qb->orderBy('a.time', 'ASC');
+        $em = $this->getEntityManager();
+        $rsm = new ResultSetMappingBuilder($em, ResultSetMappingBuilder::COLUMN_RENAMING_INCREMENT);
+        $rsm->addRootEntityFromClassMetadata(OutagesAlert::class, 'a');
+        $rsm->addJoinedEntityFromClassMetadata(MetadataEntity::class, 'm', 'a', 'entity');
+        $rsm->addJoinedEntityFromClassMetadata(MetadataEntityType::class, 'mt', 'm', 'type');
 
-        /* temporary -- skip S-ARIMA alerts for now */
-        #$qb->andWhere('a.method != \'sarima\'');
+        // watchtower_alert does not have a meta_id column; m.id provides it.
+        $selectClause = str_replace('a.meta_id AS ', 'm.id AS ', $rsm->generateSelectClause());
+
+        $conditions = [];
+        $params = [];
 
         if ($from) {
-            $qb->andWhere('a.time >= :from')->setParameter('from',
-                (int)$from - $extwindow);
+            $conditions[] = 'a.time >= :from';
+            $params['from'] = (int)$from - $extwindow;
         }
         if ($until) {
-            $qb->andWhere('a.time <= :until')->setParameter('until',
-                (int)$until + $extwindow);
+            $conditions[] = 'a.time <= :until';
+            $params['until'] = (int)$until + $extwindow;
         }
-        if ($datasource){
-            $qb->andWhere('a.fqid LIKE :datasource')->setParameter('datasource', "%".$datasource."%");
+        if ($datasource) {
+            $conditions[] = 'a.fqid LIKE :datasource';
+            $params['datasource'] = '%' . $datasource . '%';
         }
         if (isset($entityType)) {
-            $qb->andWhere('a.metaType = :metaType')
-                ->setParameter('metaType', $entityType);
+            $conditions[] = 'a.meta_type = :metaType';
+            $params['metaType'] = $entityType;
         }
         if (isset($entityCode)) {
-            $codes = explode(",", $entityCode);
-            $qb->andWhere('a.metaCode IN (:codes)')
-                ->setParameter('codes', $codes);
+            $conditions[] = 'a.meta_code IN (:codes)';
+            $params['codes'] = explode(',', $entityCode);
         }
-        if (isset($relatedType)) {
-            $qb->andWhere('a.relatedType = :relatedType')
-                ->setParameter('relatedType', $relatedType);
-        }
-        if (isset($relatedCode)) {
-            $qb->andWhere('a.relatedCode = :relatedCode')
-                ->setParameter('relatedCode', $relatedCode);
+        if (isset($relatedType) || isset($relatedCode)) {
+            $relConditions = ['r.from_id = m.id'];
+            if (isset($relatedType)) {
+                $relConditions[] = 'omt.type = :relatedType';
+                $params['relatedType'] = $relatedType;
+            }
+            if (isset($relatedCode)) {
+                $relConditions[] = 'om.code = :relatedCode';
+                $params['relatedCode'] = $relatedCode;
+            }
+            $conditions[] = 'EXISTS ('
+                . 'SELECT 1 FROM mddb_entity_relationship r '
+                . 'INNER JOIN mddb_entity om ON om.id = r.to_id '
+                . 'INNER JOIN mddb_entity_type omt ON om.type_id = omt.id '
+                . 'WHERE ' . implode(' AND ', $relConditions)
+                . ')';
         }
 
-        return $qb->getQuery()->getResult();
+        $sql = 'SELECT ' . $selectClause . ' '
+            . 'FROM watchtower_alert a '
+            . 'INNER JOIN mddb_entity m ON a.meta_code = m.code '
+            . 'INNER JOIN mddb_entity_type mt ON m.type_id = mt.id AND mt.type = a.meta_type';
+
+        if (!empty($conditions)) {
+            $sql .= ' WHERE ' . implode(' AND ', $conditions);
+        }
+
+        $sql .= ' ORDER BY a.time ASC';
+
+        $query = $em->createNativeQuery($sql, $rsm);
+        $query->setParameters($params);
+
+        return $query->getResult();
     }
 }

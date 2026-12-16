@@ -41,7 +41,7 @@ use App\Entity\MetadataEntity;
 
 /**
  * @ORM\Entity(repositoryClass="App\Repository\OutagesAlertsRepository")
- * @ORM\Table(name="alerts_with_entity_view")
+ * @ORM\Table(name="watchtower_alert")
  */
 class OutagesAlert
 {
@@ -390,20 +390,6 @@ class OutagesAlert
      * @var string
      */
     private $metaCode;
-
-    /**
-     * @ORM\Column(type="string")
-     * @Groups({"private"})
-     * @var string
-     */
-    private $relatedType;
-
-    /**
-     * @ORM\Column(type="string")
-     * @Groups({"private"})
-     * @var string
-     */
-    private $relatedCode;
 
     /**
      * @Groups({"public"})
