@@ -128,6 +128,12 @@ class OutagesEventsService
                     $lastEvent['fqScores'][$eFqid] = $event['fqScores'][$eFqid];
                 }
 
+                if ($lastEvent['method'] !== $event['method']) {
+                    $lastEvent['method'] = 'multiple';
+                }
+                if ($lastEvent['source'] !== $event['source']) {
+                    $lastEvent['source'] = 'overall';
+                }
                 if ($trackAlerts) {
                     $lastEvent['alerts'] = array_merge($lastEvent['alerts'], $event["alerts"]);
                 }
@@ -197,6 +203,114 @@ class OutagesEventsService
     }
 
     /**
+     * Build OutagesEvent objects directly from an entity-ordered alert stream
+     * without buffering all raw alerts in memory.
+     *
+     * @return OutagesEvent[]
+     */
+    public function buildEventsObjectsFromStream(
+        iterable $alerts,
+        $includeAlerts,
+        $format,
+        $from,
+        $until,
+        $limit,
+        $mergeOverlap=false,
+        $page=0,
+        $orderByAttr="time",
+        $orderByOrder="asc",
+        bool $groupedByEntity=true
+    ): array {
+        if (!$groupedByEntity) {
+            $buffered = [];
+            foreach ($alerts as $a) {
+                $buffered[] = $a;
+            }
+            return $this->buildEventsObjects($buffered, $includeAlerts, $format, $from, $until, $limit, $mergeOverlap, $page, $orderByAttr, $orderByOrder);
+        }
+
+        $res = [];
+        $meritCutoff = $from - (3 * 24 * 60 * 60);
+        $trackAlerts = (bool)$includeAlerts;
+
+        $currentEntityKey = null;
+        $currentEntity = null;
+        $currentEvents = [];
+        $currentCurEvents = [];
+
+        foreach ($alerts as $a) {
+            $entityKey = $a->getMetaType() . $a->getMetaCode();
+            if ($currentEntityKey !== null && $entityKey !== $currentEntityKey) {
+                $this->appendEventObjectsForEntity(
+                    $res, $currentEntity, $currentEvents, $currentCurEvents,
+                    $includeAlerts, $format, $until, $mergeOverlap, $meritCutoff, $trackAlerts
+                );
+                $currentEvents = [];
+                $currentCurEvents = [];
+            }
+            $currentEntityKey = $entityKey;
+            $currentEntity = $a->getEntity();
+            $this->processAlertIntoEventMap($a, $from, $until, $currentEvents, $currentCurEvents, $trackAlerts);
+        }
+
+        if ($currentEntityKey !== null) {
+            $this->appendEventObjectsForEntity(
+                $res, $currentEntity, $currentEvents, $currentCurEvents,
+                $includeAlerts, $format, $until, $mergeOverlap, $meritCutoff, $trackAlerts
+            );
+        }
+
+        return $this->sortAndSliceEvents($res, $limit, $page, $orderByAttr, $orderByOrder);
+    }
+
+    private function appendEventObjectsForEntity(
+        array &$res,
+        $entity,
+        array &$events,
+        array &$curEvents,
+        $includeAlerts,
+        $format,
+        $until,
+        bool $mergeOverlap,
+        int $meritCutoff,
+        bool $trackAlerts
+    ): void {
+        $this->finalizeOpenEvents($until, $events, $curEvents);
+        $eventMap = array_filter($events);
+        if (!$eventMap) {
+            return;
+        }
+
+        $rawEvents = [];
+        if ($mergeOverlap) {
+            $rawEvents = $this->mergeOverlappingEvents($eventMap, $meritCutoff, $trackAlerts);
+        } else {
+            foreach ($eventMap as $groupEvents) {
+                foreach ($groupEvents as $event) {
+                    $rawEvents[] = $event;
+                }
+            }
+        }
+
+        foreach ($rawEvents as $event) {
+            $ev = new OutagesEvent(
+                $event['from'],
+                $event['until'],
+                $event['alerts'],
+                $event['score'],
+                $format,
+                $includeAlerts,
+                $event['X-Overlaps-Window'],
+                $mergeOverlap
+            );
+            $ev->setEntity($entity);
+            $ev->setMethod($event['method']);
+            $ev->setDatasource($event['source'] ?? 'unknown');
+            $res[] = $ev;
+        }
+    }
+
+    /**
      * @param $alerts
      * @param $includeAlerts
      * @param $format
@@ -213,26 +327,38 @@ class OutagesEventsService
     {
         $res = [];
         $raw_events = [];
+        $meritCutoff = $from - (3 * 24 * 60 * 60);
+        $trackAlerts = (bool)$includeAlerts;
 
         $alertGroups = $this->groupAlertsByEntity($alerts);
-        foreach($alertGroups as $entity_id => $alerts) {
-            $eventMap = $this->buildEvents($alerts, $from, $until);
+        foreach($alertGroups as $entity_id => $groupAlerts) {
+            $eventMap = $this->buildEvents($groupAlerts, $from, $until, "score", $trackAlerts);
             if ($mergeOverlap) {
-                $raw_events = array_merge($raw_events, $this->mergeOverlappingEvents($eventMap));
+                $merged = $this->mergeOverlappingEvents($eventMap, $meritCutoff, $trackAlerts);
             } else {
+                $merged = [];
                 foreach ($eventMap as $id => $events) {
-                    // id = datasource + entity_type + entity_code
                     foreach ($events as $event) {
-                        $raw_events[] = $event;
+                        $merged[] = $event;
                     }
                 }
             }
-        }
-        foreach($raw_events as $event){
-            $res[] = new OutagesEvent($event['from'], $event['until'],
-                $event['alerts'], $event['score'], $format, $includeAlerts, $event['X-Overlaps-Window'], $mergeOverlap);
+            $entity = $groupAlerts[0]->getEntity();
+            foreach ($merged as $event) {
+                $ev = new OutagesEvent($event['from'], $event['until'],
+                    $event['alerts'], $event['score'], $format, $includeAlerts, $event['X-Overlaps-Window'], $mergeOverlap);
+                $ev->setEntity($entity);
+                $ev->setMethod($event['method']);
+                $ev->setDatasource($event['source'] ?? 'unknown');
+                $res[] = $ev;
+            }
         }
 
+        return $this->sortAndSliceEvents($res, $limit, $page, $orderByAttr, $orderByOrder);
+    }
+
+    private function sortAndSliceEvents(array $res, $limit, $page, $orderByAttr, $orderByOrder): array
+    {
         // source events
         if($orderByAttr=="score"){
             usort($res,
@@ -513,8 +639,13 @@ class OutagesEventsService
             if ($trackAlerts) {
                 $cE['alerts'][] = $a;
             }
-            $cE['method'] = $method;
-            $cE['datasource'] = $source;
+            if ($cE['method'] !== $method) {
+                $cE['method'] = 'multiple';
+            }
+            if ($cE['source'] !== $source) {
+                $cE['source'] = 'overall';
+            }
+            $cE['datasource'] = $cE['source'];
 
             if ($level === "normal") {
                 if ($time >= $from) {

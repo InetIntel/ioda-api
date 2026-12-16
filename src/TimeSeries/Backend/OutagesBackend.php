@@ -183,8 +183,8 @@ class OutagesBackend
     {
 
         // build events
-        $alerts = $this->alertsService->findAlerts($from, $until, $entityType, $entityCode, null, null, 0, null, null, null, 1209600);
-        $events = $this->eventsService->buildEventsObjects($alerts, false, "ioda", $from, $until, null, false, null, "time", "asc");
+        $alerts = $this->alertsService->iterateAlerts($from, $until, $entityType, $entityCode, null, 0, null, null, null, 1209600, true);
+        $events = $this->eventsService->buildEventsObjectsFromStream($alerts, false, "ioda", $from, $until, null, false, null, "time", "asc", true);
         $eventsGroups = $this->eventsService->groupEventsByEntity($events);
 
         $entities = $this->entitiesSerivce->search($entityType, $entityCode);

@@ -771,10 +771,10 @@ class OutagesController extends ApiController
         }
 
         // build events
-        $alerts = $alertsService->findAlerts($from, $until, $entityType,
-                $entityCode, $datasource, false, null, $relatedTo[0],
-                $relatedTo[1], $ignoreMethods, $extendWindow);
-        $events = $eventsService->buildEventsObjects($alerts, $includeAlerts, $format, $from, $until, $limit, $overall, $page, $orderBy[0], $orderBy[1]);
+        $alerts = $alertsService->iterateAlerts($from, $until, $entityType,
+                $entityCode, $datasource, $page, $relatedTo[0],
+                $relatedTo[1], $ignoreMethods, $extendWindow, true);
+        $events = $eventsService->buildEventsObjectsFromStream($alerts, $includeAlerts, $format, $from, $until, $limit, $overall, $page, $orderBy[0], $orderBy[1], true);
 
         $env->setData($events);
         return $this->json($env);

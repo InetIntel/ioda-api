@@ -133,6 +133,9 @@ class OutagesEvent
      */
     public function getEntity(): ?MetadataEntity
     {
+        if ($this->entity !== null) {
+            return $this->entity;
+        }
         if(!$this->alerts){
             return null;
         }
